@@ -293,6 +293,16 @@ fun App(ctx: Context) {
                     }
                 }
             }
+            if (PlanState.steps.isNotEmpty()) {
+                Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text("תוכנית", style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary)
+                        Text(PlanState.render(), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
             if (busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { job?.cancel(); Gate.answer(false); busy = false }) { Text("עצור") }
@@ -353,6 +363,115 @@ object AgentMemory {
     }
 }
 
+
+// ---- Plan decomposition (plan-and-execute + per-step verification) ----
+// Pattern from major agents: planner breaks the request into a visible
+// checklist where each step carries observable evidence; executor works in
+// order; code verifies evidence against the real screen tree before a step
+// may be marked done; a final gate compares against the original request.
+data class PlanStep(val title: String, val verify: String,
+                    var status: String = "pending", var attempts: Int = 0, var evidence: String = "")
+
+object PlanState {
+    var goal by mutableStateOf("")
+    var steps by mutableStateOf<List<PlanStep>>(emptyList())
+    fun start(g: String, list: List<PlanStep>) {
+        goal = g
+        steps = list.mapIndexed { i, st -> if (i == 0) st.copy(status = "active") else st }
+    }
+    fun clear() { goal = ""; steps = emptyList() }
+    fun render(): String = steps.mapIndexed { i, st ->
+        val mark = when (st.status) { "done" -> "☑"; "active" -> "▶"; "failed" -> "✗"; else -> "☐" }
+        "$mark ${i + 1}. ${st.title}"
+    }.joinToString("\n")
+    fun incomplete() = steps.filter { it.status == "pending" || it.status == "active" }
+    fun mark(ctx: Context, index: Int, status: String, evidence: String): String {
+        val st = steps.getOrNull(index) ?: return "אין שלב $index בתוכנית."
+        val updated = steps.map { it.copy() }.toMutableList()
+        val cur = updated[index]
+        if (status == "failed") {
+            cur.attempts++
+            if (cur.attempts >= 3) {
+                cur.status = "failed"; steps = updated
+                Audit.add(ctx, "שלב נכשל סופית: ${cur.title}")
+                return "השלב '${cur.title}' סומן כנכשל אחרי ${cur.attempts} ניסיונות. המשך לשאר השלבים ודווח על כך בכנות בסוף."
+            }
+            cur.status = "active"; steps = updated
+            return "השלב '${cur.title}' לא הצליח (ניסיון ${cur.attempts}/3). קרא מסך, נסה דרך אחרת, ואז סמן שוב."
+        }
+        // Deterministic verification: quoted exact text in the step's verify
+        // criterion must really be visible in the accessibility tree now.
+        val quoted = Regex("['\u05F3\u2018]([^'\u05F3\u2019]{1,60})['\u05F3\u2019]")
+            .findAll(cur.verify).map { it.groupValues[1].trim() }.filter { it.isNotBlank() }.toList()
+        if (quoted.isNotEmpty()) {
+            val svc = AssistantAccessibilityService.instance
+            val screen = svc?.readScreen() ?: ""
+            if (quoted.none { screen.contains(it, ignoreCase = true) }) {
+                cur.attempts++
+                if (cur.attempts >= 3) {
+                    cur.status = "failed"; steps = updated
+                    Audit.add(ctx, "אימות נכשל סופית: ${cur.title} (חסר '${quoted.first()}')")
+                    return "אימות נכשל סופית: הטקסט '${quoted.first()}' לא מופיע על המסך. השלב סומן כנכשל; דווח על כך בכנות."
+                }
+                cur.status = "active"; steps = updated
+                Audit.add(ctx, "אימות נכשל: ${cur.title} (חסר '${quoted.first()}'), ניסיון ${cur.attempts}")
+                return "אימות נכשל: הטקסט '${quoted.first()}' לא מופיע על המסך כרגע, אז השלב לא הושלם. קרא מסך, תקן את החסר (למשל הקלד את הכותרת/התוכן), ורק אז סמן שוב. ניסיון ${cur.attempts}/3."
+            }
+        } else if (evidence.isBlank()) {
+            return "חסרה ראיה. קרא מסך וסמן שוב עם evidence קצר מה ראית."
+        }
+        cur.status = "done"; cur.evidence = evidence.take(160)
+        val next = updated.indexOfFirst { it.status == "pending" }
+        if (next >= 0) updated[next].status = "active"
+        steps = updated
+        Audit.add(ctx, "שלב אומת ✓: ${cur.title} — ${cur.evidence}")
+        return if (next >= 0) "שלב ${index + 1} אומת ✓. השלב הבא: ${updated[next].title}. בצע אותו, קרא מסך לאימות, וסמן mark_step."
+               else "שלב ${index + 1} אומת ✓. כל השלבים הושלמו ואומתו. עכשיו בדוק מול הבקשה המקורית וסיים בתשובה קצרה."
+    }
+}
+
+val DEVICE_TASK_WORDS = listOf("פתח", "תפתח", "צור", "תיצור", "הוסף", "תוסיף", "כתוב", "תכתוב",
+    "שים", "תשים", "הקלד", "לחץ", "תלחץ", "שלח", "תשלח", "חפש", "תחפש", "קבע", "תקבע",
+    "הפעל", "סגור", "מחק", "ערוך", "שנה", "open", "create", "add", "write", "type", "send", "click")
+fun looksLikeDeviceTask(text: String) = DEVICE_TASK_WORDS.any { text.contains(it, ignoreCase = true) }
+
+// Planner call: same fast text model, no tools. Returns checklist steps with
+// observable verify criteria. Falls back to a generic verify-ended plan.
+fun planFor(base: String, key: String, model: String, goal: String): List<PlanStep> {
+    val fallback = listOf(
+        PlanStep("בצע את הבקשה", ""),
+        PlanStep("ודא על המסך שהבקשה הושלמה במלואה", ""))
+    val prompt = "פרק את בקשת המשתמש על טאבלט סמסונג לרשימת שלבים קצרה לביצוע באפליקציות. " +
+        "כל פרט שהמשתמש ביקש (כותרת, תוכן, נמען, זמן, שם) חייב להיות שלב נפרד משלו — אסור למזג הקלדת תוכן לתוך שלב הפתיחה ואסור להשמיט פרט. " +
+        "לכל שלב כתוב verify: ראיה נצפית על המסך שמוכיחה שהשלב הושלם. אם טקסט מדויק חייב להופיע על המסך אחרי השלב (למשל כותרת שהמשתמש ביקש), כתוב אותו ב-verify בתוך גרשיים בודדים, למשל: מופיע הטקסט 'בדיקה'. אם אין טקסט כזה, אל תשתמש בגרשיים. " +
+        "2 עד 6 שלבים, עברית קצרה. החזר JSON בלבד בלי הסברים: {\"steps\":[{\"title\":\"...\",\"verify\":\"...\"}]}\nהבקשה: $goal"
+    val body = JSONObject().put("model", model).put("stream", false).put("max_tokens", 500)
+        .put("temperature", 0).put("reasoning_effort", "low")
+        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+    val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    fun call(b: JSONObject): String? = runCatching {
+        val rq = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+            .header("Authorization", "Bearer $key")
+            .post(b.toString().toRequestBody("application/json".toMediaType())).build()
+        client.newCall(rq).execute().use { r ->
+            if (r.code !in 200..299) null
+            else JSONObject(r.body?.string() ?: "").getJSONArray("choices")
+                .getJSONObject(0).getJSONObject("message").optString("content")
+        }
+    }.getOrNull()
+    val content = call(body) ?: call(JSONObject(body.toString()).apply { remove("reasoning_effort") })
+        ?: return fallback
+    val jsonText = content.substringAfter("{", "").let { if (it.isBlank()) "" else "{$it" }
+        .substringBeforeLast("}", "").let { if (it.isBlank()) "" else "$it}" }
+    val arr = runCatching { JSONObject(jsonText).optJSONArray("steps") }.getOrNull() ?: return fallback
+    val steps = (0 until minOf(arr.length(), 6)).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        val title = o.optString("title").trim().take(70)
+        if (title.isBlank()) null else PlanStep(title, o.optString("verify").trim().take(160))
+    }
+    return if (steps.size >= 2) steps else fallback
+}
+
 val TOOLS_JSON = """
 [{"type":"function","function":{"name":"launch_app","description":"Open an installed app by Hebrew or English name or package. Call this directly with the name the user said (e.g. יוטיוב, דפדפן); do NOT call list_apps first to check if it exists.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
 {"type":"function","function":{"name":"list_apps","description":"Search installed launchable apps. Always pass query (Hebrew or English, e.g. יוטיוב) when looking for a specific app; empty query lists all.","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}},
@@ -366,6 +485,7 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"press_back","description":"Press Android back","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"press_home","description":"Press Android home","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"remember","description":"Save a small non-sensitive fact to on-device memory: user preference, app name/location learned, or a flow that worked. Never save passwords, keys, codes, banking or personal IDs.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}},
+{"type":"function","function":{"name":"mark_step","description":"Mark a plan step done ONLY after reading the screen and seeing its verify evidence, or failed after a real attempt. The app checks quoted verify text against the real screen and rejects false completion.","parameters":{"type":"object","properties":{"index":{"type":"integer"},"status":{"type":"string","enum":["done","failed"]},"evidence":{"type":"string"}},"required":["index","status"]}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -524,6 +644,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
                 if (shot == null) tree + "\n(צילום מסך לא זמין)"
                 else tree + "\n[SCREENSHOT_ATTACHED]" }
+            "mark_step" -> PlanState.mark(ctx, args.optInt("index", -1), args.optString("status", "done"), args.optString("evidence"))
             "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
                 "נשמר בזיכרון" else "לא נשמר (ריק או רגיש)"
             "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
@@ -571,11 +692,13 @@ fun humanStatus(name: String, args: JSONObject): String = when (name) {
     "search_files" -> "מחפש קבצים…"
     "device_info" -> "בודק את המכשיר…"
     "remember" -> "זוכר…"
+    "mark_step" -> "מאמת שלב…"
     else -> "עובד…"
 }
 fun humanDone(name: String, result: String): String = when {
     result.startsWith("המשתמש דחה") -> "הפעולה נדחתה"
     result.startsWith("חסום") -> "חסום מטעמי בטיחות"
+    name == "mark_step" -> if (result.contains("אומת")) "שלב אומת ✓" else "האימות לא עבר, מתקן…"
     name == "read_screen" -> "קראתי את המסך"
     name in listOf("click_element", "click_at") -> "לחצתי"
     name == "launch_app" -> if (result.startsWith("נפתחה")) "האפליקציה נפתחה" else "לא מצאתי את האפליקציה"
@@ -623,6 +746,20 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
 }
 suspend fun agentInner(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
+    val goal = history.lastOrNull { it.role == "user" }?.text ?: ""
+    if (looksLikeDeviceTask(goal)) {
+        onStep("מתכנן שלבים…")
+        val steps = planFor(base, key, model, goal)
+        PlanState.start(goal, steps)
+        Audit.add(ctx, "תוכנית: " + steps.joinToString(" ← ") { it.title })
+        onStep("תוכנית:\n" + PlanState.render())
+    } else PlanState.clear()
+    val planBlock = if (PlanState.steps.isEmpty()) "" else
+        " תוכנית הביצוע (בצע בסדר, שלב אחרי שלב): " +
+        PlanState.steps.mapIndexed { i, st -> "${i}. ${st.title} (אימות: ${st.verify})" }.joinToString("; ") +
+        ". אחרי כל שלב קרא read_screen, השווה לראיית האימות, ורק אם היא באמת על המסך קרא mark_step עם index, status=done ו-evidence קצר. " +
+        "אם הראיה חסרה, תקן ונסה שוב — אל תעבור לשלב הבא ואל תסיים. אם שלב נכשל באמת קרא mark_step עם status=failed. " +
+        "אסור לסיים בתשובה לפני שכל השלבים סומנו done או failed."
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
     val messages = JSONArray()
     messages.put(JSONObject().put("role", "system").put("content",
@@ -631,6 +768,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "מיפוי שמות: פתקים/הערות = Samsung Notes, יומן/לוח שנה = Calendar של סמסונג (לא יומן הביקורת של האפליקציה הזו), גלריה/תמונות = Gallery, מצלמה = Camera, הגדרות = Settings, קבצים/הקבצים שלי = My Files, שעון = Clock, מחשבון = Calculator, הודעות = Messages, טלפון = Phone, אנשי קשר = Contacts, דפדפן/אינטרנט = Samsung Internet או Chrome, חנות = Play Store, מפות = Maps, מייל = Gmail, יוטיוב = YouTube, וואטסאפ = WhatsApp. " +
         "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה." +
         AgentMemory.promptBlock(ctx) +
+        planBlock +
         " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
@@ -638,7 +776,8 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     var useReasoning = true
     var activeModel = model
     var retries = 0
-    repeat(16) {
+    var finalChecks = 0
+    repeat(28) {
         val body = JSONObject().put("model", activeModel).put("messages", messages).put("stream", false)
         if (useReasoning) body.put("reasoning_effort", "low")
         if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
@@ -679,7 +818,29 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         val message = JSONObject(respText).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
         val toolCalls = message.optJSONArray("tool_calls")
         if (toolCalls == null || toolCalls.length() == 0) {
-            return message.optString("content").ifBlank { "(תשובה ריקה)" }
+            val answer = message.optString("content").ifBlank { "(תשובה ריקה)" }
+            val missing = PlanState.incomplete()
+            if (missing.isNotEmpty() && finalChecks < 2) {
+                // Final verification against the original request: unfinished
+                // steps send the agent back to fix instead of claiming done.
+                finalChecks++
+                onStep("בודק מול הבקשה המקורית…")
+                Audit.add(ctx, "בדיקת סיום: חסרים " + missing.joinToString { it.title })
+                messages.put(message)
+                messages.put(JSONObject().put("role", "user").put("content",
+                    "בדיקת סיום מול הבקשה המקורית: \"$goal\". שלבים שעדיין לא אומתו: " +
+                    missing.joinToString("; ") { it.title } +
+                    ". קרא read_screen עכשיו, השלם או תקן את החסר בפועל, וסמן כל שלב ב-mark_step עם ראיה מהמסך. אל תסיים לפני שכולם אומתו או סומנו כנכשלו."))
+                return@repeat
+            }
+            if (missing.isNotEmpty())
+                return answer + "\n⚠️ לא הצלחתי לאמת: " + missing.joinToString(", ") { it.title }
+            val failed = PlanState.steps.filter { it.status == "failed" }
+            if (failed.isNotEmpty())
+                return answer + "\n⚠️ שלבים שנכשלו: " + failed.joinToString(", ") { it.title }
+            if (PlanState.steps.isNotEmpty())
+                return answer + "\n✓ כל שלבי התוכנית אומתו על המסך."
+            return answer
         }
         messages.put(message)
         for (i in 0 until toolCalls.length()) {
@@ -697,8 +858,9 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                     if (vision != null) "\nניתוח ראייה (צילום מסך):\n$vision" else "(שרת הראייה לא זמין כרגע, ממשיך לפי מבנה המסך בלבד)")
             }
             onStep(humanDone(name, result))
+            if (name == "mark_step") onStep(PlanState.render())
             messages.put(JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id")).put("content", result))
         }
     }
-    return "עצרתי אחרי 8 צעדי כלים."
+    return "עצרתי אחרי צעדים רבים." + if (PlanState.incomplete().isEmpty()) "" else "\n⚠️ לא הושלם: " + PlanState.incomplete().joinToString(", ") { it.title }
 }
