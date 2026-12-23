@@ -140,7 +140,7 @@ fun App(ctx: Context) {
     val msgs = remember { mutableStateListOf<Msg>() }
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<Job?>(null) }
-    var manualOpen by remember { mutableStateOf(false) }
+    var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var checking by remember { mutableStateOf(false) }
     val availability = remember { mutableStateListOf<Pair<String, String>>() }
     LaunchedEffect(Unit) { Audit.load(ctx) }
@@ -232,7 +232,7 @@ fun App(ctx: Context) {
             OutlinedButton(shape = RoundedCornerShape(50),
                 onClick = { manualOpen = !manualOpen }) { Text("הכנס ידנית") }
             Spacer(Modifier.height(8.dp))
-            if (manualOpen || apiKey.isBlank()) {
+            if (manualOpen) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
