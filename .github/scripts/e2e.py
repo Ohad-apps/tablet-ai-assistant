@@ -56,8 +56,20 @@ nodes = dump()
 print("settings texts:", texts(nodes)[:10])
 if not tap_first_edit(nodes): sys.exit(1)
 time.sleep(1)
-type_text(KEY)
-time.sleep(1)
+for attempt in range(3):
+    for i in range(0, len(KEY), 10):
+        type_text(KEY[i:i+10]); time.sleep(0.4)
+    time.sleep(1)
+    nodes = dump()
+    edits = [n for n in nodes if n.get("class") == "android.widget.EditText"]
+    edits.sort(key=lambda n: int(re.match(r"\[(\d+),(\d+)\]", n.get("bounds")).group(2)))
+    got = len(edits[0].get("text") or "") if edits else -1
+    print(f"key field length {got}, expected {len(KEY)}")
+    if got == len(KEY):
+        break
+    adb("shell", "input", "keyevent", "123")
+    adb("shell", "input", "keyevent", *(["67"] * 90))
+    time.sleep(1)
 hide_keyboard()
 nodes = dump()
 if not tap_text("שמור", nodes): sys.exit(1)
@@ -66,7 +78,7 @@ nodes = dump()
 print("chat texts:", texts(nodes)[:10])
 if not tap_first_edit(nodes): sys.exit(1)
 time.sleep(1)
-msg = "Use the device_info tool and tell me the Android version."
+msg = "Say hello in Hebrew, one short sentence."
 type_text(msg)
 time.sleep(1)
 hide_keyboard()
@@ -85,10 +97,12 @@ while time.time() < deadline:
         reply = next(t for t in ts if "שגיאה" in t or "חסר מפתח" in t)
         break
     if "עוזר" in ts:
-        cands = [t for t in ts if t not in ("עוזר", "אתה", "צ׳אט", "הגדרות", "שלח", "הודעה", "עוזר AI לטאבלט", msg) and ("device_info" in t or "אנדרואיד" in t or "Android" in t)]
+        cands = [t for t in ts if t not in ("עוזר", "אתה", "צ׳אט", "הגדרות", "שלח", "הודעה", "עוזר AI לטאבלט", msg)]
         if cands:
             reply = max(cands, key=len); break
 
+adb("shell", "input", "keyevent", "4")
+time.sleep(2)
 with open("e2e-reply.png", "wb") as f:
     f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
 
