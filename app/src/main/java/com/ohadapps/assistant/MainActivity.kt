@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -73,6 +75,34 @@ object SecureKey {
     }
 }
 
+object Gate {
+    var pending by mutableStateOf<String?>(null)
+    private var deferred: CompletableDeferred<Boolean>? = null
+    suspend fun ask(desc: String): Boolean {
+        pending = desc
+        val d = CompletableDeferred<Boolean>(); deferred = d
+        val r = d.await(); pending = null; return r
+    }
+    fun answer(ok: Boolean) { deferred?.complete(ok) }
+}
+
+object Audit {
+    val log = mutableStateListOf<String>()
+    fun add(ctx: Context, entry: String) {
+        val line = "${java.text.SimpleDateFormat("HH:mm:ss").format(java.util.Date())} $entry"
+        log.add(0, line)
+        val prefs = ctx.getSharedPreferences("audit", Context.MODE_PRIVATE)
+        val old = prefs.getString("log", "") ?: ""
+        prefs.edit().putString("log", (line + "\n" + old).take(8000)).apply()
+    }
+    fun load(ctx: Context) {
+        if (log.isEmpty()) (ctx.getSharedPreferences("audit", Context.MODE_PRIVATE)
+            .getString("log", "") ?: "").lines().filter { it.isNotBlank() }.forEach { log.add(it) }
+    }
+}
+
+val BLOCKED = listOf("bank", "paypal", "bit", "paybox", "leumi", "hapoalim", "discount", "mizrahi", "wallet")
+
 data class Msg(val role: String, val text: String)
 
 @Composable
@@ -86,15 +116,29 @@ fun App(ctx: Context) {
     var busy by remember { mutableStateOf(false) }
     val msgs = remember { mutableStateListOf<Msg>() }
     val scope = rememberCoroutineScope()
+    var job by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("עוזר AI לטאבלט", style = MaterialTheme.typography.headlineMedium)
         Row {
             Button(onClick = { tab = 0 }, Modifier.padding(end = 8.dp)) { Text("צ׳אט") }
-            OutlinedButton(onClick = { tab = 1 }) { Text("הגדרות") }
+            OutlinedButton(onClick = { tab = 1 }, Modifier.padding(end = 8.dp)) { Text("הגדרות") }
+            OutlinedButton(onClick = { tab = 2 }) { Text("יומן") }
         }
         Spacer(Modifier.height(12.dp))
-        if (tab == 1) {
+        Gate.pending?.let { desc ->
+            AlertDialog(onDismissRequest = { Gate.answer(false) },
+                title = { Text("אישור פעולה") }, text = { Text(desc) },
+                confirmButton = { Button(onClick = { Gate.answer(true) }) { Text("אשר") } },
+                dismissButton = { OutlinedButton(onClick = { Gate.answer(false) }) { Text("דחה") } })
+        }
+        if (tab == 2) {
+            LazyColumn(Modifier.weight(1f)) {
+                items(Audit.log) { line -> Text(line, Modifier.padding(vertical = 2.dp)) }
+            }
+            if (Audit.log.isEmpty()) Text("היומן ריק")
+        } else if (tab == 1) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(model, { model = it }, label = { Text("מודל") }, modifier = Modifier.fillMaxWidth())
@@ -111,6 +155,17 @@ fun App(ctx: Context) {
                 ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }) { Text("פתח הגדרות נגישות") }
+            Spacer(Modifier.height(12.dp))
+            Text("בועה צפה 🌿 (לחיצה ארוכה עליה סוגרת)")
+            Row {
+                OutlinedButton(onClick = {
+                    if (!android.provider.Settings.canDrawOverlays(ctx)) {
+                        ctx.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } else ctx.startService(Intent(ctx, OverlayService::class.java))
+                }, Modifier.padding(end = 8.dp)) { Text("הפעל בועה") }
+                OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה בועה") }
+            }
         } else {
             LazyColumn(Modifier.weight(1f)) {
                 items(msgs) { m ->
@@ -122,17 +177,20 @@ fun App(ctx: Context) {
                     }
                 }
             }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (busy) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                OutlinedButton(onClick = { job?.cancel(); Gate.answer(false); busy = false }) { Text("עצור") }
+            }
             Row {
                 OutlinedTextField(input, { input = it }, label = { Text("הודעה") }, modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
                 Button(enabled = !busy && input.isNotBlank(), onClick = {
                     val text = input.trim(); input = ""; msgs.add(Msg("user", text)); busy = true
-                    scope.launch {
+                    job = scope.launch {
                         val history = msgs.toList()
                         val reply = withContext(Dispatchers.IO) {
                             agent(ctx, baseUrl, apiKey, model, history) { step ->
-                                scope.launch { msgs.add(Msg("step", step)) }
+                                job = scope.launch { msgs.add(Msg("step", step)) }
                             }
                         }
                         msgs.add(Msg("assistant", reply)); busy = false
@@ -150,12 +208,40 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"search_files","description":"Search files on device by name","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
 {"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
 {"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree (accessibility). Use before clicking.","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"click_element","description":"Click element by index from read_screen (needs user approval)","parameters":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}}},
+{"type":"function","function":{"name":"type_text","description":"Type into focused field (needs user approval)","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},
+{"type":"function","function":{"name":"scroll","description":"Scroll screen up or down","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}}},
+{"type":"function","function":{"name":"press_back","description":"Press Android back","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"press_home","description":"Press Android home","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
-fun executeTool(ctx: Context, name: String, args: JSONObject): String {
+suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
+    val sensitive = name in listOf("click_element", "type_text", "launch_app", "open_url")
+    if (sensitive) {
+        val desc = when (name) {
+            "click_element" -> "לחיצה על אלמנט ${args.optInt("index")}"
+            "type_text" -> "הקלדה: ${args.optString("text")}"
+            "launch_app" -> "פתיחת אפליקציה: ${args.optString("name")}"
+            else -> "פתיחת קישור: ${args.optString("url")}"
+        }
+        Audit.add(ctx, "בקשת אישור: $desc")
+        if (!Gate.ask(desc)) { Audit.add(ctx, "נדחה: $desc"); return "המשתמש דחה את הפעולה: $desc" }
+        Audit.add(ctx, "אושר: $desc")
+    }
+    val svc = AssistantAccessibilityService.instance
+    if (name in listOf("click_element", "type_text", "scroll", "press_back", "press_home")) {
+        if (svc == null) return "שירות הנגישות לא פעיל."
+        val pkg = svc.currentPackage().lowercase()
+        if (BLOCKED.any { it in pkg }) { Audit.add(ctx, "נחסם (רשימת חסימה): $pkg"); return "חסום: אפליקציה רגישה ($pkg). לא מבצע פעולות שם." }
+    }
     return try {
         when (name) {
+            "click_element" -> svc!!.clickIndex(args.optInt("index"))
+            "type_text" -> svc!!.typeIntoFocused(args.optString("text"))
+            "scroll" -> svc!!.swipe(args.optString("direction") == "down")
+            "press_back" -> if (svc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)) "חזרה בוצעה" else "חזרה נכשלה"
+            "press_home" -> if (svc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)) "בית בוצע" else "בית נכשל"
             "list_apps" -> {
                 val pm = ctx.packageManager
                 val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -165,6 +251,7 @@ fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             }
             "launch_app" -> {
                 val q = args.optString("name").trim()
+                if (BLOCKED.any { it in q.lowercase() }) return "חסום: אפליקציה רגישה. לא פותח."
                 val pm = ctx.packageManager
                 var launch = pm.getLaunchIntentForPackage(q)
                 if (launch == null) {
@@ -201,7 +288,7 @@ fun executeTool(ctx: Context, name: String, args: JSONObject): String {
     } catch (e: Exception) { "שגיאת כלי $name: ${e.message}" }
 }
 
-fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
+suspend fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
     val messages = JSONArray()

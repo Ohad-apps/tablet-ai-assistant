@@ -40,3 +40,41 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 }
+
+// Stage 4 actions (appended as extensions on the service via companion helpers)
+fun AssistantAccessibilityService.clickIndex(index: Int): String {
+    val node = AssistantAccessibilityService.lastNodes.getOrNull(index)
+        ?: return "אין אלמנט $index. קרא מסך קודם."
+    return tapAt(node.bounds.centerX().toFloat(), node.bounds.centerY().toFloat(), "לחיצה על [${node.index}] ${node.text.ifBlank { node.desc }}")
+}
+
+fun AssistantAccessibilityService.tapAt(x: Float, y: Float, label: String): String {
+    val path = android.graphics.Path().apply { moveTo(x, y) }
+    val gesture = android.accessibilityservice.GestureDescription.Builder()
+        .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 80)).build()
+    return if (dispatchGesture(gesture, null, null)) "בוצע: $label" else "המחווה נכשלה: $label"
+}
+
+fun AssistantAccessibilityService.swipe(up: Boolean): String {
+    val dm = resources.displayMetrics
+    val x = dm.widthPixels / 2f
+    val y1 = dm.heightPixels * if (up) 0.75f else 0.25f
+    val y2 = dm.heightPixels * if (up) 0.25f else 0.75f
+    val path = android.graphics.Path().apply { moveTo(x, y1); lineTo(x, y2) }
+    val gesture = android.accessibilityservice.GestureDescription.Builder()
+        .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 300)).build()
+    return if (dispatchGesture(gesture, null, null)) "גלילה בוצעה" else "גלילה נכשלה"
+}
+
+fun AssistantAccessibilityService.typeIntoFocused(text: String): String {
+    val root = rootInActiveWindow ?: return "אין חלון פעיל"
+    val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        ?: return "אין שדה ממוקד. לחץ קודם על שדה טקסט."
+    val args = android.os.Bundle().apply {
+        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+    }
+    return if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) "הוקלד: $text" else "הקלדה נכשלה"
+}
+
+fun AssistantAccessibilityService.currentPackage(): String =
+    rootInActiveWindow?.packageName?.toString() ?: ""
