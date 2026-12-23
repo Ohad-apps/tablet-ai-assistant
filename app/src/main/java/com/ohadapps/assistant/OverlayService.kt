@@ -42,6 +42,8 @@ class OverlayService : Service() {
     private var params: WindowManager.LayoutParams? = null
     private var expanded = false
     private var busy = false
+    private var runJob: kotlinx.coroutines.Job? = null
+    private lateinit var stopBtn: Button
 
     private lateinit var statusView: TextView
     private lateinit var replyScroll: ScrollView
@@ -192,10 +194,25 @@ class OverlayService : Service() {
                     .apply { marginStart = dp(8) }
             })
         }
+        stopBtn = Button(this).apply {
+            text = "⏹ עצור ריצה"; setTextColor(Color.WHITE); textSize = 15f
+            background = pillBg(0xFFB71C1C.toInt(), 26)
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6) }
+            setOnClickListener {
+                runJob?.cancel(); Gate.answer(false)
+                busy = false; sendBtn.isEnabled = true
+                stopBtn.visibility = View.GONE; setStatus("הופסק")
+            }
+        }
         body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             addView(statusView)
+            addView(stopBtn)
             addView(replyScroll)
             addView(approvalRow)
             addView(inputRow)
@@ -283,9 +300,10 @@ class OverlayService : Service() {
     }
 
     private fun setStatus(s: String) {
-        headerStatus.text = s
-        statusView.text = s
-        statusView.visibility = if (s.isBlank()) View.GONE else View.VISIBLE
+        val clean = s.lineSequence().firstOrNull { it.isNotBlank() }?.take(90) ?: ""
+        headerStatus.text = clean
+        statusView.text = clean
+        statusView.visibility = if (clean.isBlank()) View.GONE else View.VISIBLE
     }
 
     private fun send() {
@@ -294,6 +312,8 @@ class OverlayService : Service() {
         input.setText("")
         busy = true
         sendBtn.isEnabled = false
+        if (!expanded) expand()
+        stopBtn.visibility = View.VISIBLE
         setStatus("חושב…")
         history.add(Msg("user", text))
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -301,7 +321,7 @@ class OverlayService : Service() {
         val base = prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: ""
         val model = prefs.getString("model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: ""
         val snapshot = history.toList()
-        scope.launch {
+        runJob = scope.launch {
             try {
                 val reply = withContext(Dispatchers.IO) {
                     agent(this@OverlayService, base, key, model, snapshot) { step ->
@@ -317,9 +337,12 @@ class OverlayService : Service() {
                 replyView.text = "שגיאה: ${e.message}"
                 replyScroll.visibility = View.VISIBLE
                 setStatus("שגיאה")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                setStatus("הופסק")
             } finally {
                 busy = false
                 sendBtn.isEnabled = true
+                stopBtn.visibility = View.GONE
             }
         }
     }
