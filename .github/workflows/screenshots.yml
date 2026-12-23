@@ -37,10 +37,13 @@ jobs:
             python3 .github/scripts/tap_settings.py
             sleep 3
             adb exec-out screencap -p > real-settings.png
-            ls -l real-chat.png real-settings.png
+            python3 .github/scripts/island.py
+            ls -l real-chat.png real-settings.png island-collapsed.png island-expanded.png
       - uses: actions/upload-artifact@v4
         with:
           name: real-screenshots
           path: |
             real-chat.png
             real-settings.png
+            island-collapsed.png
+            island-expanded.png
