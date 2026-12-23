@@ -78,3 +78,62 @@ fun AssistantAccessibilityService.typeIntoFocused(text: String): String {
 
 fun AssistantAccessibilityService.currentPackage(): String =
     rootInActiveWindow?.packageName?.toString() ?: ""
+
+// --- Screen mirroring (local overwrite only, never cloud-stored) + tap marker ---
+object ScreenMirror {
+    @Volatile var latestJpeg: ByteArray? = null
+    @Volatile var latestAt: Long = 0
+}
+suspend fun AssistantAccessibilityService.captureScreen(ctx: android.content.Context): ByteArray? {
+    if (android.os.Build.VERSION.SDK_INT < 30) return null
+    val bmp = kotlinx.coroutines.suspendCancellableCoroutine<android.graphics.Bitmap?> { cont ->
+        takeScreenshot(android.view.Display.DEFAULT_DISPLAY,
+            java.util.concurrent.Executors.newSingleThreadExecutor(),
+            object : TakeScreenshotCallback {
+                override fun onSuccess(r: ScreenshotResult) {
+                    val hb = r.hardwareBuffer
+                    val b = android.graphics.Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                        ?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                    hb.close(); cont.resume(b) {}
+                }
+                override fun onFailure(code: Int) { cont.resume(null) {} }
+            })
+    } ?: return null
+    val scale = minOf(1f, 1280f / maxOf(bmp.width, bmp.height))
+    val scaled = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(
+        bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+    val out = java.io.ByteArrayOutputStream()
+    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
+    val bytes = out.toByteArray()
+    // Overwrite the single local copy every capture; no cloud storage.
+    runCatching { java.io.File(ctx.filesDir, "last_screen.jpg").writeBytes(bytes) }
+    ScreenMirror.latestJpeg = bytes; ScreenMirror.latestAt = System.currentTimeMillis()
+    return bytes
+}
+
+object TapMarker {
+    fun show(ctx: android.content.Context, x: Float, y: Float) {
+        if (!android.provider.Settings.canDrawOverlays(ctx)) return
+        val wm = ctx.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager
+        val d = ctx.resources.displayMetrics.density
+        val size = (56 * d).toInt()
+        val ring = android.view.View(ctx).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(0x332E7D32); setStroke((3 * d).toInt(), 0xFF66BB6A.toInt())
+            }
+        }
+        val p = android.view.WindowManager.LayoutParams(size, size,
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            android.graphics.PixelFormat.TRANSLUCENT).apply {
+            gravity = android.view.Gravity.TOP or android.view.Gravity.LEFT
+            this.x = (x - size / 2).toInt(); this.y = (y - size / 2).toInt()
+        }
+        runCatching { wm.addView(ring, p) }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            runCatching { wm.removeView(ring) }
+        }, 1100)
+    }
+}
