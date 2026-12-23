@@ -58,6 +58,21 @@ class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val history = mutableListOf<Msg>()
     private val handler = Handler(Looper.getMainLooper())
+    private var statusBase = "מוכן"
+    private var dotTick = 0
+    private val thinkingAnim = object : Runnable {
+        override fun run() {
+            if (busy) {
+                dotTick = (dotTick + 1) % 4
+                val dots = ".".repeat(dotTick)
+                headerStatus.text = "$statusBase$dots"
+                statusView.text = "$statusBase$dots"
+                // leaf pulse via header alpha breathing
+                headerStatus.alpha = 0.55f + 0.45f * ((dotTick % 2).toFloat())
+            }
+            handler.postDelayed(this, 450)
+        }
+    }
     private val gatePoll = object : Runnable {
         override fun run() {
             val pending = Gate.pending
@@ -247,6 +262,7 @@ class OverlayService : Service() {
         params = p
         wm?.addView(island, p)
         handler.post(gatePoll)
+        handler.post(thinkingAnim)
         return START_STICKY
     }
 
@@ -301,6 +317,7 @@ class OverlayService : Service() {
 
     private fun setStatus(s: String) {
         val clean = s.lineSequence().firstOrNull { it.isNotBlank() }?.take(90) ?: ""
+        statusBase = clean.removeSuffix("…")
         headerStatus.text = clean
         statusView.text = clean
         statusView.visibility = if (clean.isBlank()) View.GONE else View.VISIBLE
@@ -349,6 +366,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(gatePoll)
+        handler.removeCallbacks(thinkingAnim)
         scope.cancel()
         root?.let { runCatching { wm?.removeView(it) } }
         root = null
