@@ -135,6 +135,7 @@ fun App(ctx: Context) {
     var apiKey by remember { mutableStateOf(runCatching { SecureKey.decrypt(prefs.getString("key", "") ?: "") }.getOrDefault("")) }
     var baseUrl by remember { mutableStateOf(prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
+    var visionModel by remember { mutableStateOf(prefs.getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val msgs = remember { mutableStateListOf<Msg>() }
@@ -236,11 +237,13 @@ fun App(ctx: Context) {
             if (manualOpen) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(model, { model = it }, label = { Text("מודל טקסט מהיר") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(visionModel, { visionModel = it }, label = { Text("מודל ראייה (רק עם צילום מסך)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             Button(shape = RoundedCornerShape(50), onClick = {
                 prefs.edit().putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
-                    .putString("base", baseUrl.trim()).putString("model", model.trim()).apply()
+                    .putString("base", baseUrl.trim()).putString("model", model.trim())
+                    .putString("vision_model", visionModel.trim()).apply()
                 tab = 0
             }) { Text("שמור") }
             Text("המפתח מוצפן ב־Android Keystore ולא נשמר כטקסט גלוי.")
@@ -591,10 +594,12 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
     val b64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
     val content = JSONArray()
         .put(JSONObject().put("type", "text").put("text",
-            "Screenshot of an Android tablet. List the main visible clickable elements: label + center coordinates normalized 0..1000 (x,y). Short list, Hebrew labels if visible. Accessibility tree for cross-reference:\n" + tree.take(3000)))
+            "Screenshot of an Android tablet with Set-of-Mark numbered green boxes. Each number is an element index. List relevant numbered elements: number + what it is (Hebrew if visible). The agent will click by number (click_element index). Also note important visible items without a box with normalized 0..1000 coordinates for click_at. Accessibility tree:\n" + tree.take(3000)))
         .put(JSONObject().put("type", "image_url").put("image_url",
             JSONObject().put("url", "data:image/jpeg;base64,$b64")))
-    val body = JSONObject().put("model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+    val visionModel = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        .getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+    val body = JSONObject().put("model", visionModel)
         .put("stream", false).put("max_tokens", 700)
         .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
