@@ -3,3 +3,5 @@
 שלב 1: שלד Kotlin + Jetpack Compose, ממשק עברי RTL, מסך הגדרות (מפתח API, Base URL, מודל), צ׳אט ישיר ל־endpoint תואם OpenAI (ברירת מחדל NVIDIA), מפתח מוצפן ב־Android Keystore.
 
 APK נבנה ב־GitHub Actions ומתפרסם ב־Releases בכל push ל־main.
+
+שלב 2: לולאת סוכן עם כלים בטוחים (פתיחת אפליקציה, רשימת אפליקציות, חיפוש קבצים, פתיחת קישור, מידע מכשיר), עד 8 צעדים, צעדי כלים גלויים בצ׳אט.

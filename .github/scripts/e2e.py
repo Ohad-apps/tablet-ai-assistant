@@ -66,7 +66,7 @@ nodes = dump()
 print("chat texts:", texts(nodes)[:10])
 if not tap_first_edit(nodes): sys.exit(1)
 time.sleep(1)
-msg = "Say hello in Hebrew, one short sentence."
+msg = "Use the device_info tool and tell me the Android version."
 type_text(msg)
 time.sleep(1)
 hide_keyboard()
@@ -85,12 +85,10 @@ while time.time() < deadline:
         reply = next(t for t in ts if "שגיאה" in t or "חסר מפתח" in t)
         break
     if "עוזר" in ts:
-        cands = [t for t in ts if t not in ("עוזר", "אתה", "צ׳אט", "הגדרות", "שלח", "הודעה", "עוזר AI לטאבלט", msg)]
+        cands = [t for t in ts if t not in ("עוזר", "אתה", "צ׳אט", "הגדרות", "שלח", "הודעה", "עוזר AI לטאבלט", msg) and ("device_info" in t or "אנדרואיד" in t or "Android" in t)]
         if cands:
             reply = max(cands, key=len); break
 
-adb("shell", "input", "keyevent", "4")
-time.sleep(2)
 with open("e2e-reply.png", "wb") as f:
     f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
 

@@ -1,6 +1,10 @@
 package com.ohadapps.assistant
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -106,7 +110,7 @@ fun App(ctx: Context) {
                 items(msgs) { m ->
                     Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Column(Modifier.padding(10.dp)) {
-                            Text(if (m.role == "user") "אתה" else "עוזר", style = MaterialTheme.typography.labelMedium)
+                            Text(when(m.role){"user"->"אתה";"step"->"כלי";else->"עוזר"}, style = MaterialTheme.typography.labelMedium)
                             Text(m.text)
                         }
                     }
@@ -119,7 +123,12 @@ fun App(ctx: Context) {
                 Button(enabled = !busy && input.isNotBlank(), onClick = {
                     val text = input.trim(); input = ""; msgs.add(Msg("user", text)); busy = true
                     scope.launch {
-                        val reply = withContext(Dispatchers.IO) { chat(baseUrl, apiKey, model, msgs.toList()) }
+                        val history = msgs.toList()
+                        val reply = withContext(Dispatchers.IO) {
+                            agent(ctx, baseUrl, apiKey, model, history) { step ->
+                                scope.launch { msgs.add(Msg("step", step)) }
+                            }
+                        }
                         msgs.add(Msg("assistant", reply)); busy = false
                     }
                 }) { Text("שלח") }
@@ -128,20 +137,100 @@ fun App(ctx: Context) {
     }
 }
 
-fun chat(base: String, key: String, model: String, history: List<Msg>): String {
-    if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
+
+val TOOLS_JSON = """
+[{"type":"function","function":{"name":"launch_app","description":"Open an installed app by name or package","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
+{"type":"function","function":{"name":"list_apps","description":"List installed launchable apps","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"search_files","description":"Search files on device by name","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
+{"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
+{"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
+"""
+
+fun executeTool(ctx: Context, name: String, args: JSONObject): String {
     return try {
-        val arr = JSONArray()
-        history.forEach { arr.put(JSONObject().put("role", it.role).put("content", it.text)) }
-        val body = JSONObject().put("model", model).put("messages", arr).put("stream", false).toString()
-        val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
+        when (name) {
+            "list_apps" -> {
+                val pm = ctx.packageManager
+                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                pm.queryIntentActivities(intent, 0).take(80)
+                    .joinToString("\n") { "${it.loadLabel(pm)} (${it.activityInfo.packageName})" }
+                    .ifBlank { "לא נמצאו אפליקציות" }
+            }
+            "launch_app" -> {
+                val q = args.optString("name").trim()
+                val pm = ctx.packageManager
+                var launch = pm.getLaunchIntentForPackage(q)
+                if (launch == null) {
+                    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    val match = pm.queryIntentActivities(intent, 0).firstOrNull {
+                        it.loadLabel(pm).toString().contains(q, true) || it.activityInfo.packageName.contains(q, true)
+                    }
+                    if (match != null) launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+                }
+                if (launch == null) "לא נמצאה אפליקציה: $q"
+                else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch); "נפתחה: $q" }
+            }
+            "search_files" -> {
+                val q = args.optString("query")
+                val uri = MediaStore.Files.getContentUri("external")
+                val cols = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA)
+                val out = mutableListOf<String>()
+                ctx.contentResolver.query(uri, cols, "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%$q%"), null)?.use { c ->
+                    while (c.moveToNext() && out.size < 20) out.add("${c.getString(0)} — ${c.getString(1) ?: ""}")
+                }
+                if (out.isEmpty()) "לא נמצאו קבצים עבור: $q" else out.joinToString("\n")
+            }
+            "open_url" -> {
+                val url = args.optString("url")
+                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                "נפתח: $url"
+            }
+            "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
+            else -> "כלי לא מוכר: $name"
+        }
+    } catch (e: Exception) { "שגיאת כלי $name: ${e.message}" }
+}
+
+fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
+    if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
+    val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
+    val messages = JSONArray()
+    messages.put(JSONObject().put("role", "system").put("content",
+        "אתה עוזר AI על טאבלט אנדרואיד. ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים."))
+    history.filter { it.role == "user" || it.role == "assistant" }
+        .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
+    var useTools = true
+    repeat(8) {
+        val body = JSONObject().put("model", model).put("messages", messages).put("stream", false)
+        if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
         val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
             .header("Authorization", "Bearer $key")
-            .post(body.toRequestBody("application/json".toMediaType())).build()
-        client.newCall(req).execute().use { r ->
-            val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) return "שגיאה ${r.code}: ${s.take(500)}"
-            JSONObject(s).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        val respText: String; val code: Int
+        try {
+            client.newCall(req).execute().use { r -> code = r.code; respText = r.body?.string() ?: "" }
+        } catch (e: Exception) { return "שגיאת רשת: ${e.message}" }
+        if (code !in 200..299) {
+            if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
+            return "שגיאה $code: ${respText.take(500)}"
         }
-    } catch (e: Exception) { "שגיאת רשת: ${e.message}" }
+        val message = JSONObject(respText).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+        val toolCalls = message.optJSONArray("tool_calls")
+        if (toolCalls == null || toolCalls.length() == 0) {
+            return message.optString("content").ifBlank { "(תשובה ריקה)" }
+        }
+        messages.put(message)
+        for (i in 0 until toolCalls.length()) {
+            val tc = toolCalls.getJSONObject(i)
+            val fn = tc.getJSONObject("function")
+            val name = fn.getString("name")
+            val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
+            onStep("מפעיל כלי: $name $args")
+            val result = executeTool(ctx, name, args)
+            onStep("$name ← ${result.take(300)}")
+            messages.put(JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id")).put("content", result))
+        }
+    }
+    return "עצרתי אחרי 8 צעדי כלים."
 }
