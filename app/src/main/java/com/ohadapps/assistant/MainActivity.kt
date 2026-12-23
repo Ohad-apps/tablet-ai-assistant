@@ -245,8 +245,8 @@ fun App(ctx: Context) {
 
 
 val TOOLS_JSON = """
-[{"type":"function","function":{"name":"launch_app","description":"Open an installed app by name or package","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
-{"type":"function","function":{"name":"list_apps","description":"List installed launchable apps","parameters":{"type":"object","properties":{}}}},
+[{"type":"function","function":{"name":"launch_app","description":"Open an installed app by Hebrew or English name or package. Call this directly with the name the user said (e.g. יוטיוב, דפדפן); do NOT call list_apps first to check if it exists.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
+{"type":"function","function":{"name":"list_apps","description":"Search installed launchable apps. Always pass query (Hebrew or English, e.g. יוטיוב) when looking for a specific app; empty query lists all.","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}},
 {"type":"function","function":{"name":"search_files","description":"Search files on device by name","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
 {"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
 {"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree (accessibility). Use before clicking.","parameters":{"type":"object","properties":{}}}},
@@ -257,6 +257,42 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"press_home","description":"Press Android home","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
+
+// Hebrew/English aliases -> search keywords (label/package fragments)
+val APP_ALIASES = mapOf(
+    "יוטיוב" to listOf("youtube"), "דפדפן" to listOf("chrome", "browser", "internet", "samsung internet"),
+    "כרום" to listOf("chrome"), "גלריה" to listOf("gallery"), "מצלמה" to listOf("camera"),
+    "הגדרות" to listOf("settings"), "חנות" to listOf("play store", "vending"), "מפות" to listOf("maps"),
+    "גימייל" to listOf("gmail"), "מייל" to listOf("gmail", "mail", "email"),
+    "וואטסאפ" to listOf("whatsapp"), "טלגרם" to listOf("telegram"), "אינסטגרם" to listOf("instagram"),
+    "פייסבוק" to listOf("facebook"), "שעון" to listOf("clock"), "מחשבון" to listOf("calculator"),
+    "קבצים" to listOf("files", "my files"), "הודעות" to listOf("messages", "messaging"),
+    "טלפון" to listOf("phone", "dialer"), "לוח שנה" to listOf("calendar"), "הערות" to listOf("notes"),
+    "ספוטיפיי" to listOf("spotify"), "מוזיקה" to listOf("music", "spotify"), "נטפליקס" to listOf("netflix")
+)
+val KNOWN_PACKAGES = mapOf(
+    "יוטיוב" to listOf("com.google.android.youtube"), "youtube" to listOf("com.google.android.youtube"),
+    "דפדפן" to listOf("com.android.chrome", "com.sec.android.app.sbrowser"),
+    "כרום" to listOf("com.android.chrome"), "chrome" to listOf("com.android.chrome"),
+    "גימייל" to listOf("com.google.android.gm"), "gmail" to listOf("com.google.android.gm"),
+    "מפות" to listOf("com.google.android.apps.maps"), "חנות" to listOf("com.android.vending"),
+    "וואטסאפ" to listOf("com.whatsapp"), "טלגרם" to listOf("org.telegram.messenger"),
+    "אינסטגרם" to listOf("com.instagram.android"), "פייסבוק" to listOf("com.facebook.katana"),
+    "ספוטיפיי" to listOf("com.spotify.music"), "נטפליקס" to listOf("com.netflix.mediaclient")
+)
+fun knownPackages(q: String) = KNOWN_PACKAGES[q.trim().lowercase()] ?: emptyList()
+fun launcherApps(ctx: Context): List<Pair<String, String>> {
+    val pm = ctx.packageManager
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    return pm.queryIntentActivities(intent, 0)
+        .map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
+        .distinctBy { it.second }.sortedBy { it.first.lowercase() }
+}
+fun appMatches(label: String, pkg: String, q: String): Boolean {
+    val query = q.trim().lowercase(); if (query.isBlank()) return true
+    val terms = listOf(query) + (APP_ALIASES[query] ?: emptyList())
+    return terms.any { label.contains(it, true) || pkg.contains(it.replace(" ", ""), true) || pkg.contains(it, true) }
+}
 
 suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
     val sensitive = name in listOf("click_element", "type_text", "launch_app", "open_url")
@@ -285,28 +321,34 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             "press_back" -> if (svc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)) "חזרה בוצעה" else "חזרה נכשלה"
             "press_home" -> if (svc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)) "בית בוצע" else "בית נכשל"
             "list_apps" -> {
-                val pm = ctx.packageManager
-                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                pm.queryIntentActivities(intent, 0).take(80)
-                    .joinToString("\n") { "${it.loadLabel(pm)} (${it.activityInfo.packageName})" }
-                    .ifBlank { "לא נמצאו אפליקציות" }
+                val q = args.optString("query").trim()
+                val all = launcherApps(ctx)
+                val found = if (q.isBlank()) all else all.filter { appMatches(it.first, it.second, q) }
+                if (found.isEmpty()) "לא נמצאה אפליקציה התואמת לחיפוש: $q (נסה launch_app ישירות עם השם)"
+                else "נמצאו ${found.size} מתוך ${all.size} אפליקציות:\n" +
+                    found.joinToString("\n") { "${it.first} (${it.second})" }
             }
             "launch_app" -> {
                 val q = args.optString("name").trim()
                 if (BLOCKED.any { it in q.lowercase() }) return "חסום: אפליקציה רגישה. לא פותח."
                 val pm = ctx.packageManager
                 var launch = pm.getLaunchIntentForPackage(q)
+                var label = q
                 if (launch == null) {
-                    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    val match = pm.queryIntentActivities(intent, 0).firstOrNull {
-                        it.loadLabel(pm).toString().contains(q, true) || it.activityInfo.packageName.contains(q, true)
+                    // Known packages for common apps (Hebrew name -> package)
+                    for (pkg in knownPackages(q)) {
+                        launch = pm.getLaunchIntentForPackage(pkg)
+                        if (launch != null) { label = pkg; break }
                     }
-                    if (match != null) launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+                }
+                if (launch == null) {
+                    val match = launcherApps(ctx).firstOrNull { appMatches(it.first, it.second, q) }
+                    if (match != null) { launch = pm.getLaunchIntentForPackage(match.second); label = match.first }
                 }
                 val resolvedPkg = launch?.component?.packageName?.lowercase() ?: ""
                 if (BLOCKED.any { it in resolvedPkg }) { Audit.add(ctx, "נחסם פתיחה: $resolvedPkg"); return "חסום: אפליקציה רגישה. לא פותח." }
                 if (launch == null) "לא נמצאה אפליקציה: $q"
-                else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch); "נפתחה: $q" }
+                else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch); "נפתחה: $label" }
             }
             "search_files" -> {
                 val q = args.optString("query")
@@ -339,7 +381,7 @@ suspend fun agent(ctx: Context, base: String, key: String, model: String, histor
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
     val messages = JSONArray()
     messages.put(JSONObject().put("role", "system").put("content",
-        "אתה עוזר AI על טאבלט אנדרואיד. ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים."))
+        "אתה עוזר AI על טאבלט אנדרואיד. ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים. לפתיחת אפליקציה קרא ישירות ל-launch_app עם השם שהמשתמש אמר (עברית או אנגלית); אל תבדוק קודם ב-list_apps ואל תסיק שאפליקציה לא מותקנת מרשימה חלקית."))
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
