@@ -89,6 +89,8 @@ while time.time() < deadline:
         if cands:
             reply = max(cands, key=len); break
 
+adb("shell", "input", "keyevent", "4")
+time.sleep(2)
 with open("e2e-reply.png", "wb") as f:
     f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
 
