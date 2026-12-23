@@ -14,6 +14,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -158,6 +160,7 @@ fun App(ctx: Context) {
             }
             if (Audit.log.isEmpty()) Text("היומן ריק")
         } else if (tab == 1) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(model, { model = it }, label = { Text("מודל") }, modifier = Modifier.fillMaxWidth())
@@ -184,6 +187,7 @@ fun App(ctx: Context) {
                     } else ctx.startService(Intent(ctx, OverlayService::class.java))
                 }, Modifier.padding(end = 8.dp)) { Text("הפעל בועה") }
                 OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה בועה") }
+            }
             }
         } else {
             if (apiKey.isBlank()) {
