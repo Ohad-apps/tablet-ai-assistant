@@ -94,20 +94,20 @@ class OverlayService : Service() {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(radiusDp).toFloat()
         setColor(color)
-        setStroke(dp(1), 0xFF2E7D32.toInt())
+        setStroke(dp(1), 0xFF6E9B7E.toInt())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (root != null) return START_STICKY
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        val dark = 0xF20B1F10.toInt()          // deep green, near-black like Dynamic Island
-        val accent = 0xFF66BB6A.toInt()
-        val lightText = 0xFFE8F5E9.toInt()
+        val dark = 0xF22E4036.toInt()          // deep green, near-black like Dynamic Island
+        val accent = 0xFF9DBEA8.toInt()
+        val lightText = 0xFFF7FAF7.toInt()
 
         // Header (always visible): leaf + name + live status
         headerStatus = TextView(this).apply {
-            text = "מוכן"; textSize = 13f; setTextColor(0xFFA5D6A7.toInt())
+            text = "מוכן"; textSize = 13f; setTextColor(0xFFF2F7F3.toInt())
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -126,7 +126,7 @@ class OverlayService : Service() {
 
         // Body (expanded only): status, reply, approval, input row
         statusView = TextView(this).apply {
-            text = ""; textSize = 13f; setTextColor(0xFFA5D6A7.toInt())
+            text = ""; textSize = 13f; setTextColor(0xFFF2F7F3.toInt())
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(18), 0, dp(18), dp(4))
             visibility = View.GONE
@@ -152,25 +152,25 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(14), dp(4), dp(14), dp(4))
-            background = pillBg(0xFF1B3A20.toInt(), 24)
+            background = pillBg(0xFF3D5748.toInt(), 24)
             visibility = View.GONE
             addView(approvalText)
             addView(Button(this@OverlayService).apply {
                 text = "אשר"; setTextColor(Color.WHITE)
-                background = pillBg(0xFF2E7D32.toInt(), 20)
+                background = pillBg(0xFF6E9B7E.toInt(), 20)
                 setOnClickListener { Gate.answer(true) }
             })
             addView(Button(this@OverlayService).apply {
                 text = "דחה"; setTextColor(lightText)
-                background = pillBg(0xFF24402A.toInt(), 20)
+                background = pillBg(0xFF465C4E.toInt(), 20)
                 setOnClickListener { Gate.answer(false) }
             })
         }
         input = EditText(this).apply {
             hint = "כתוב לעוזר…"
-            setHintTextColor(0xFF81C784.toInt())
+            setHintTextColor(0xFFB9CFC0.toInt())
             setTextColor(lightText); textSize = 16f
-            background = pillBg(0xFF14301A.toInt(), 26)
+            background = pillBg(0xFF33473B.toInt(), 26)
             setPadding(dp(18), dp(10), dp(18), dp(10))
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             imeOptions = EditorInfo.IME_ACTION_SEND
@@ -182,13 +182,13 @@ class OverlayService : Service() {
         }
         sendBtn = Button(this).apply {
             text = "שלח"; setTextColor(Color.WHITE); textSize = 15f
-            background = pillBg(0xFF2E7D32.toInt(), 26)
+            background = pillBg(0xFF6E9B7E.toInt(), 26)
             setPadding(dp(20), dp(8), dp(20), dp(8))
             setOnClickListener { send() }
         }
         val collapseBtn = Button(this).apply {
             text = "⌄"; setTextColor(lightText); textSize = 16f
-            background = pillBg(0xFF24402A.toInt(), 26)
+            background = pillBg(0xFF465C4E.toInt(), 26)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { collapse() }
         }
@@ -211,7 +211,7 @@ class OverlayService : Service() {
         }
         stopBtn = Button(this).apply {
             text = "⏹ עצור ריצה"; setTextColor(Color.WHITE); textSize = 15f
-            background = pillBg(0xFFB71C1C.toInt(), 26)
+            background = pillBg(0xFFB85C5C.toInt(), 26)
             setPadding(dp(20), dp(8), dp(20), dp(8))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
