@@ -47,7 +47,7 @@ def type_text(s):
     adb("shell", "input", "text", s.replace(" ", "%s"))
 
 def hide_keyboard():
-    adb("shell", "input", "keyevent", "111")  # ESC hides IME without navigating
+    adb("shell", "input", "keyevent", "4")  # BACK hides IME
     time.sleep(1)
 
 time.sleep(2)
