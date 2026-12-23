@@ -54,17 +54,17 @@ class MainActivity : ComponentActivity() {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 MaterialTheme(
                         colorScheme = if (isSystemInDarkTheme()) darkColorScheme(
-                            primary = Color(0xFFA5D6A7), onPrimary = Color(0xFF102015),
-                            primaryContainer = Color(0xFF2E7D32), onPrimaryContainer = Color(0xFFE8F5E9),
-                            secondary = Color(0xFF81C784), background = Color(0xFF0E1A10),
-                            surface = Color(0xFF1B2E1F), onSurface = Color(0xFFE8F5E9),
-                            surfaceVariant = Color(0xFF24402A), onSurfaceVariant = Color(0xFFC8E6C9))
+                            primary = Color(0xFFC9DECF), onPrimary = Color(0xFF24362B),
+                            primaryContainer = Color(0xFF3D5748), onPrimaryContainer = Color(0xFFF2F7F3),
+                            secondary = Color(0xFFA9C4B2), background = Color(0xFF18211C),
+                            surface = Color(0xFF22302A), onSurface = Color(0xFFF2F7F3),
+                            surfaceVariant = Color(0xFF2E4036), onSurfaceVariant = Color(0xFFD6E4DA))
                         else lightColorScheme(
-                            primary = Color(0xFF2E7D32), onPrimary = Color.White,
-                            primaryContainer = Color(0xFFC8E6C9), onPrimaryContainer = Color(0xFF1B5E20),
-                            secondary = Color(0xFF66BB6A), background = Color(0xFFF1F8E9),
-                            surface = Color.White, onSurface = Color(0xFF1B2E1F),
-                            surfaceVariant = Color(0xFFE8F5E9), onSurfaceVariant = Color(0xFF33691E)),
+                            primary = Color(0xFF6E9B7E), onPrimary = Color.White,
+                            primaryContainer = Color(0xFFE4EFE7), onPrimaryContainer = Color(0xFF33513F),
+                            secondary = Color(0xFF9DBEA8), background = Color(0xFFFBFDFB),
+                            surface = Color.White, onSurface = Color(0xFF2A3A30),
+                            surfaceVariant = Color(0xFFEDF3EE), onSurfaceVariant = Color(0xFF5A7263)),
                         shapes = Shapes(
                             extraSmall = RoundedCornerShape(12.dp), small = RoundedCornerShape(16.dp),
                             medium = RoundedCornerShape(20.dp), large = RoundedCornerShape(26.dp),
@@ -150,18 +150,18 @@ fun App(ctx: Context) {
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
         // Dynamic-Island style header pill
         Row(Modifier.align(Alignment.CenterHorizontally)
-                .background(Color(0xFF0B1F10), RoundedCornerShape(50))
+                .background(Color(0xFF2E4036), RoundedCornerShape(50))
                 .padding(horizontal = 22.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("🌿", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.width(8.dp))
-            Text("עוזר AI", style = MaterialTheme.typography.titleMedium, color = Color(0xFFE8F5E9))
+            Text("עוזר AI", style = MaterialTheme.typography.titleMedium, color = Color(0xFFF7FAF7))
             Spacer(Modifier.width(10.dp))
             Box(Modifier.size(8.dp).background(
-                if (busy) Color(0xFFFFD54F) else Color(0xFF66BB6A), RoundedCornerShape(50)))
+                if (busy) Color(0xFFE8D9A8) else Color(0xFFB9D6C2), RoundedCornerShape(50)))
             Spacer(Modifier.width(6.dp))
             Text(if (busy) "עובד" else "מוכן", style = MaterialTheme.typography.labelMedium,
-                color = Color(0xFFA5D6A7))
+                color = Color(0xFFD6E4DA))
         }
         Spacer(Modifier.height(14.dp))
         // Bubble tab bar
