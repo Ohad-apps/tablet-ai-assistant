@@ -143,9 +143,10 @@ fun App(ctx: Context) {
         Text("🌿 עוזר AI לטאבלט", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
         Text("עוזר אישי שפועל באישורך", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
         Row {
-            Button(onClick = { tab = 0 }, Modifier.padding(end = 8.dp)) { Text("צ׳אט") }
-            OutlinedButton(onClick = { tab = 1 }, Modifier.padding(end = 8.dp)) { Text("הגדרות") }
-            OutlinedButton(onClick = { tab = 2 }) { Text("יומן") }
+            listOf("צ׳אט", "הגדרות", "יומן").forEachIndexed { i, label ->
+                if (tab == i) Button(onClick = { tab = i }, Modifier.padding(end = 8.dp)) { Text(label) }
+                else OutlinedButton(onClick = { tab = i }, Modifier.padding(end = 8.dp)) { Text(label) }
+            }
         }
         Spacer(Modifier.height(12.dp))
         Gate.pending?.let { desc ->
@@ -159,6 +160,7 @@ fun App(ctx: Context) {
                 items(Audit.log) { line -> Text(line, Modifier.padding(vertical = 2.dp)) }
             }
             if (Audit.log.isEmpty()) Text("היומן ריק")
+            else OutlinedButton(onClick = { Audit.log.clear(); ctx.getSharedPreferences("audit", Context.MODE_PRIVATE).edit().remove("log").apply() }) { Text("נקה יומן") }
         } else if (tab == 1) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
@@ -223,13 +225,17 @@ fun App(ctx: Context) {
                 Button(enabled = !busy && input.isNotBlank(), onClick = {
                     val text = input.trim(); input = ""; msgs.add(Msg("user", text)); busy = true
                     job = scope.launch {
-                        val history = msgs.toList()
-                        val reply = withContext(Dispatchers.IO) {
-                            agent(ctx, baseUrl, apiKey, model, history) { step ->
-                                job = scope.launch { msgs.add(Msg("step", step)) }
+                        try {
+                            val history = msgs.toList()
+                            val reply = withContext(Dispatchers.IO) {
+                                agent(ctx, baseUrl, apiKey, model, history) { step ->
+                                    scope.launch { msgs.add(Msg("step", step)) }
+                                }
                             }
-                        }
-                        msgs.add(Msg("assistant", reply)); busy = false
+                            msgs.add(Msg("assistant", reply))
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            msgs.add(Msg("step", "הופסק על ידי המשתמש"))
+                        } finally { busy = false }
                     }
                 }) { Text("שלח") }
             }
@@ -266,7 +272,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
         Audit.add(ctx, "אושר: $desc")
     }
     val svc = AssistantAccessibilityService.instance
-    if (name in listOf("click_element", "type_text", "scroll", "press_back", "press_home")) {
+    if (name in listOf("click_element", "type_text", "scroll", "press_back", "press_home", "read_screen")) {
         if (svc == null) return "שירות הנגישות לא פעיל."
         val pkg = svc.currentPackage().lowercase()
         if (BLOCKED.any { it in pkg }) { Audit.add(ctx, "נחסם (רשימת חסימה): $pkg"); return "חסום: אפליקציה רגישה ($pkg). לא מבצע פעולות שם." }
@@ -297,6 +303,8 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                     }
                     if (match != null) launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
                 }
+                val resolvedPkg = launch?.component?.packageName?.lowercase() ?: ""
+                if (BLOCKED.any { it in resolvedPkg }) { Audit.add(ctx, "נחסם פתיחה: $resolvedPkg"); return "חסום: אפליקציה רגישה. לא פותח." }
                 if (launch == null) "לא נמצאה אפליקציה: $q"
                 else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch); "נפתחה: $q" }
             }
@@ -312,7 +320,9 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 if (out.isEmpty()) "לא נמצאו קבצים עבור: $q" else out.joinToString("\n")
             }
             "open_url" -> {
-                val url = args.optString("url")
+                val url = args.optString("url").trim()
+                if (!url.startsWith("https://", true) && !url.startsWith("http://", true))
+                    return "חסום: רק קישורי http/https מותרים." 
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 "נפתח: $url"
             }
