@@ -337,6 +337,7 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
 {"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree (accessibility). Use before clicking.","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"click_element","description":"Click element by index from read_screen (needs user approval)","parameters":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}}},
+{"type":"function","function":{"name":"click_at","description":"Click at normalized screen coordinates x,y in 0..1000 from the screenshot vision analysis (needs user approval). Prefer click_element when a tree index matches.","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"label":{"type":"string"}},"required":["x","y"]}}},
 {"type":"function","function":{"name":"type_text","description":"Type into focused field (needs user approval)","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},
 {"type":"function","function":{"name":"scroll","description":"Scroll screen up or down","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}}},
 {"type":"function","function":{"name":"press_back","description":"Press Android back","parameters":{"type":"object","properties":{}}}},
@@ -381,10 +382,11 @@ fun appMatches(label: String, pkg: String, q: String): Boolean {
 }
 
 suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
-    val sensitive = name in listOf("click_element", "type_text", "launch_app", "open_url")
+    val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url")
     if (sensitive) {
         val desc = when (name) {
-            "click_element" -> "לחיצה על אלמנט ${args.optInt("index")}"
+            "click_element" -> "לחיצה על " + (AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let { it.text.ifBlank { it.desc } }?.ifBlank { "אלמנט" } ?: "אלמנט")
+            "click_at" -> "לחיצה על ${args.optString("label").ifBlank { "נקודה במסך" }}"
             "type_text" -> "הקלדה: ${args.optString("text")}"
             "launch_app" -> "פתיחת אפליקציה: ${args.optString("name")}"
             else -> "פתיחת קישור: ${args.optString("url")}"
@@ -394,14 +396,24 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
         Audit.add(ctx, "אושר: $desc")
     }
     val svc = AssistantAccessibilityService.instance
-    if (name in listOf("click_element", "type_text", "scroll", "press_back", "press_home", "read_screen")) {
+    if (name in listOf("click_element", "click_at", "type_text", "scroll", "press_back", "press_home", "read_screen")) {
         if (svc == null) return "שירות הנגישות לא פעיל."
         val pkg = svc.currentPackage().lowercase()
         if (BLOCKED.any { it in pkg }) { Audit.add(ctx, "נחסם (רשימת חסימה): $pkg"); return "חסום: אפליקציה רגישה ($pkg). לא מבצע פעולות שם." }
     }
     return try {
         when (name) {
-            "click_element" -> svc!!.clickIndex(args.optInt("index"))
+            "click_element" -> {
+                AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let {
+                    TapMarker.show(ctx, it.bounds.centerX().toFloat(), it.bounds.centerY().toFloat()) }
+                kotlinx.coroutines.delay(750)
+                svc!!.clickIndex(args.optInt("index")) }
+            "click_at" -> {
+                val dm = ctx.resources.displayMetrics
+                val x = args.optInt("x") / 1000f * dm.widthPixels
+                val y = args.optInt("y") / 1000f * dm.heightPixels
+                TapMarker.show(ctx, x, y); kotlinx.coroutines.delay(750)
+                svc!!.tapAt(x, y, args.optString("label").ifBlank { "נקודה" }) }
             "type_text" -> svc!!.typeIntoFocused(args.optString("text"))
             "scroll" -> svc!!.swipe(args.optString("direction") == "down")
             "press_back" -> if (svc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)) "חזרה בוצעה" else "חזרה נכשלה"
@@ -454,8 +466,11 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 "נפתח: $url"
             }
-            "read_screen" -> AssistantAccessibilityService.instance?.readScreen()
-                ?: "שירות הנגישות לא פעיל. בקש מהמשתמש להפעיל אותו בהגדרות האפליקציה."
+            "read_screen" -> {
+                val tree = svc!!.readScreen()
+                val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
+                if (shot == null) tree + "\n(צילום מסך לא זמין)"
+                else tree + "\n[SCREENSHOT_ATTACHED]" }
             "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
             else -> "כלי לא מוכר: $name"
         }
@@ -510,6 +525,71 @@ fun pingChain(base: String, key: String): List<Triple<String, String, Boolean>> 
 }
 
 suspend fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
+    // Active screen mirroring during the run: capture every 4s, overwrite the
+    // single local copy. Skips sensitive apps. Never stored in any cloud.
+    val mirror = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        while (true) {
+            val svc = AssistantAccessibilityService.instance
+            val pkg = svc?.currentPackage()?.lowercase() ?: ""
+            if (svc != null && BLOCKED.none { it in pkg })
+                runCatching { svc.captureScreen(ctx) }
+            kotlinx.coroutines.delay(4000)
+        }
+    }
+    try { return agentInner(ctx, base, key, model, history, onStep) }
+    finally { mirror.cancel() }
+}
+fun humanStatus(name: String, args: JSONObject): String = when (name) {
+    "read_screen" -> "קורא את המסך…"
+    "click_element" -> "לוחץ על " + (AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let { it.text.ifBlank { it.desc } }?.ifBlank { "אלמנט" } ?: "אלמנט") + "…"
+    "click_at" -> "לוחץ על ${args.optString("label").ifBlank { "נקודה במסך" }}…"
+    "type_text" -> "מקליד…"
+    "launch_app" -> "פותח ${args.optString("name")}…"
+    "list_apps" -> "מחפש אפליקציה…"
+    "scroll" -> "גולל…"
+    "press_back" -> "חוזר אחורה…"
+    "press_home" -> "חוזר למסך הבית…"
+    "open_url" -> "פותח קישור…"
+    "search_files" -> "מחפש קבצים…"
+    "device_info" -> "בודק את המכשיר…"
+    else -> "עובד…"
+}
+fun humanDone(name: String, result: String): String = when {
+    result.startsWith("המשתמש דחה") -> "הפעולה נדחתה"
+    result.startsWith("חסום") -> "חסום מטעמי בטיחות"
+    name == "read_screen" -> "קראתי את המסך"
+    name in listOf("click_element", "click_at") -> "לחצתי"
+    name == "launch_app" -> if (result.startsWith("נפתחה")) "האפליקציה נפתחה" else "לא מצאתי את האפליקציה"
+    else -> "בוצע"
+}
+// Vision pass: latest mirrored screenshot -> Nemotron Super VL (image input).
+// Returns element descriptions with normalized 0..1000 coordinates to combine
+// with the accessibility tree indices for accurate clicking.
+fun visionDescribe(ctx: Context, base: String, key: String, tree: String): String? {
+    val jpeg = ScreenMirror.latestJpeg ?: return null
+    val b64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
+    val content = JSONArray()
+        .put(JSONObject().put("type", "text").put("text",
+            "Screenshot of an Android tablet. List the main visible clickable elements: label + center coordinates normalized 0..1000 (x,y). Short list, Hebrew labels if visible. Accessibility tree for cross-reference:\n" + tree.take(3000)))
+        .put(JSONObject().put("type", "image_url").put("image_url",
+            JSONObject().put("url", "data:image/jpeg;base64,$b64")))
+    val body = JSONObject().put("model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        .put("stream", false).put("max_tokens", 700)
+        .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+    val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+        .header("Authorization", "Bearer $key")
+        .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+    return runCatching {
+        client.newCall(req).execute().use { r ->
+            if (r.code !in 200..299) null
+            else JSONObject(r.body?.string() ?: "").getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").optString("content").ifBlank { null }
+        }
+    }.getOrNull()
+}
+suspend fun agentInner(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
     val messages = JSONArray()
@@ -546,9 +626,16 @@ suspend fun agent(ctx: Context, base: String, key: String, model: String, histor
             val fn = tc.getJSONObject("function")
             val name = fn.getString("name")
             val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
-            onStep("מפעיל כלי: $name $args")
-            val result = executeTool(ctx, name, args)
-            onStep("$name ← ${result.take(300)}")
+            onStep(humanStatus(name, args))
+            var result = executeTool(ctx, name, args)
+            Audit.add(ctx, "$name ← ${result.take(500)}")
+            if (result.contains("[SCREENSHOT_ATTACHED]")) {
+                onStep("מסתכל על המסך…")
+                val vision = visionDescribe(ctx, base, key, result.substringBefore("[SCREENSHOT_ATTACHED]"))
+                result = result.replace("[SCREENSHOT_ATTACHED]",
+                    if (vision != null) "\nניתוח ראייה (צילום מסך):\n$vision" else "(ניתוח ראייה לא זמין)")
+            }
+            onStep(humanDone(name, result))
             messages.put(JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id")).put("content", result))
         }
     }
