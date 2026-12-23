@@ -94,9 +94,9 @@ suspend fun AssistantAccessibilityService.captureScreen(ctx: android.content.Con
                     val hb = r.hardwareBuffer
                     val b = android.graphics.Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
                         ?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-                    hb.close(); cont.resume(b) {}
+                    hb.close(); cont.resumeWith(Result.success(b))
                 }
-                override fun onFailure(code: Int) { cont.resume(null) {} }
+                override fun onFailure(code: Int) { cont.resumeWith(Result.success(null)) }
             })
     } ?: return null
     val scale = minOf(1f, 1280f / maxOf(bmp.width, bmp.height))
