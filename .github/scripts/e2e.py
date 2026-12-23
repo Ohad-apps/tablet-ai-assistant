@@ -1,0 +1,101 @@
+import os, re, subprocess, sys, time, xml.etree.ElementTree as ET
+
+KEY = os.environ.get("NVIDIA_API_KEY", "")
+if not KEY:
+    print("FAIL: NVIDIA_API_KEY env empty (org secret not available to this repo)")
+    sys.exit(1)
+print(f"key present, length {len(KEY)} (value not printed)")
+
+def adb(*args):
+    return subprocess.run(["adb", *args], capture_output=True, text=True)
+
+def dump():
+    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+    adb("pull", "/sdcard/ui.xml", "ui.xml")
+    try:
+        return list(ET.parse("ui.xml").iter("node"))
+    except Exception as e:
+        print("dump parse failed", e); return []
+
+def texts(nodes):
+    return [(n.get("text") or "") for n in nodes if (n.get("text") or "").strip()]
+
+def tap_node(n):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds") or "")
+    x = (int(m.group(1)) + int(m.group(3))) // 2
+    y = (int(m.group(2)) + int(m.group(4))) // 2
+    adb("shell", "input", "tap", str(x), str(y))
+
+def tap_text(label, nodes=None):
+    for n in (nodes or dump()):
+        if label in (n.get("text") or ""):
+            print("tap", label); tap_node(n); return True
+    print("NOT FOUND:", label); return False
+
+def tap_first_edit(nodes):
+    edits = [n for n in nodes if n.get("class") == "android.widget.EditText"]
+    if not edits:
+        print("no EditText found"); return False
+    # topmost field = API key in settings / message field in chat
+    edits.sort(key=lambda n: int(re.match(r"\[(\d+),(\d+)\]", n.get("bounds")).group(2)))
+    tap_node(edits[0]); return True
+
+def type_text(s):
+    adb("shell", "input", "text", s.replace(" ", "%s"))
+
+def hide_keyboard():
+    adb("shell", "input", "keyevent", "111")  # ESC hides IME without navigating
+    time.sleep(1)
+
+time.sleep(2)
+nodes = dump()
+print("initial texts:", texts(nodes)[:10])
+if not tap_text("הגדרות", nodes): sys.exit(1)
+time.sleep(2)
+nodes = dump()
+print("settings texts:", texts(nodes)[:10])
+if not tap_first_edit(nodes): sys.exit(1)
+time.sleep(1)
+type_text(KEY)
+time.sleep(1)
+hide_keyboard()
+nodes = dump()
+if not tap_text("שמור", nodes): sys.exit(1)
+time.sleep(2)
+nodes = dump()
+print("chat texts:", texts(nodes)[:10])
+if not tap_first_edit(nodes): sys.exit(1)
+time.sleep(1)
+msg = "Say hello in Hebrew, one short sentence."
+type_text(msg)
+time.sleep(1)
+hide_keyboard()
+nodes = dump()
+if not tap_text("שלח", nodes): sys.exit(1)
+print("message sent, waiting for reply...")
+
+deadline = time.time() + 240
+reply = None
+while time.time() < deadline:
+    time.sleep(10)
+    nodes = dump()
+    ts = texts(nodes)
+    print("poll texts:", [t[:60] for t in ts])
+    if any("שגיאה" in t or "חסר מפתח" in t for t in ts):
+        reply = next(t for t in ts if "שגיאה" in t or "חסר מפתח" in t)
+        break
+    if "עוזר" in ts:
+        cands = [t for t in ts if t not in ("עוזר", "אתה", "צ׳אט", "הגדרות", "שלח", "הודעה", "עוזר AI לטאבלט", msg)]
+        if cands:
+            reply = max(cands, key=len); break
+
+with open("e2e-reply.png", "wb") as f:
+    f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
+
+if reply and "שגיאה" not in reply and "חסר מפתח" not in reply:
+    print("PASS reply:", reply[:300])
+    open("e2e-result.txt", "w").write("PASS\n" + reply)
+else:
+    print("FAIL reply:", (reply or "timeout, no assistant message")[:300])
+    open("e2e-result.txt", "w").write("FAIL\n" + (reply or "timeout"))
+    sys.exit(1)
