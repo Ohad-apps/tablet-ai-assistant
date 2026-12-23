@@ -11,6 +11,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,16 +142,39 @@ fun App(ctx: Context) {
     var job by remember { mutableStateOf<Job?>(null) }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("🌿 עוזר AI לטאבלט", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
-        Text("עוזר אישי שפועל באישורך", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
-        Row {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
+        // Dynamic-Island style header pill
+        Row(Modifier.align(Alignment.CenterHorizontally)
+                .background(Color(0xFF0B1F10), RoundedCornerShape(50))
+                .padding(horizontal = 22.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("🌿", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.width(8.dp))
+            Text("עוזר AI", style = MaterialTheme.typography.titleMedium, color = Color(0xFFE8F5E9))
+            Spacer(Modifier.width(10.dp))
+            Box(Modifier.size(8.dp).background(
+                if (busy) Color(0xFFFFD54F) else Color(0xFF66BB6A), RoundedCornerShape(50)))
+            Spacer(Modifier.width(6.dp))
+            Text(if (busy) "עובד" else "מוכן", style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFFA5D6A7))
+        }
+        Spacer(Modifier.height(14.dp))
+        // Bubble tab bar
+        Row(Modifier.align(Alignment.CenterHorizontally)
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                .padding(5.dp)) {
             listOf("צ׳אט", "הגדרות", "יומן").forEachIndexed { i, label ->
-                if (tab == i) Button(onClick = { tab = i }, Modifier.padding(end = 8.dp)) { Text(label) }
-                else OutlinedButton(onClick = { tab = i }, Modifier.padding(end = 8.dp)) { Text(label) }
+                Box(Modifier.background(
+                        if (tab == i) MaterialTheme.colorScheme.primary else Color.Transparent,
+                        RoundedCornerShape(50))
+                    .clickable { tab = i }
+                    .padding(horizontal = 22.dp, vertical = 9.dp)) {
+                    Text(label, color = if (tab == i) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(14.dp))
         Gate.pending?.let { desc ->
             AlertDialog(onDismissRequest = { Gate.answer(false) },
                 title = { Text("אישור פעולה") }, text = { Text(desc) },
@@ -163,9 +189,9 @@ fun App(ctx: Context) {
             else OutlinedButton(onClick = { Audit.log.clear(); ctx.getSharedPreferences("audit", Context.MODE_PRIVATE).edit().remove("log").apply() }) { Text("נקה יומן") }
         } else if (tab == 1) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             Button(onClick = {
                 prefs.edit().putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
@@ -180,15 +206,15 @@ fun App(ctx: Context) {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }) { Text("פתח הגדרות נגישות") }
             Spacer(Modifier.height(12.dp))
-            Text("בועה צפה 🌿 (לחיצה ארוכה עליה סוגרת)")
+            Text("אי צף 🌿 — פס למעלה במרכז, לחיצה מרחיבה אותו להקלדה בלי לפתוח את האפליקציה (לחיצה ארוכה עליו סוגרת)")
             Row {
                 OutlinedButton(onClick = {
                     if (!android.provider.Settings.canDrawOverlays(ctx)) {
                         ctx.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     } else ctx.startService(Intent(ctx, OverlayService::class.java))
-                }, Modifier.padding(end = 8.dp)) { Text("הפעל בועה") }
-                OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה בועה") }
+                }, Modifier.padding(end = 8.dp)) { Text("הפעל אי צף") }
+                OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה אי צף") }
             }
             }
         } else {
@@ -201,16 +227,27 @@ fun App(ctx: Context) {
                     }
                 }
             }
-            LazyColumn(Modifier.weight(1f)) {
+            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(msgs) { m ->
-                    Card(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        colors = CardDefaults.cardColors(containerColor = when (m.role) {
-                            "user" -> MaterialTheme.colorScheme.primaryContainer
-                            "step" -> MaterialTheme.colorScheme.surfaceVariant
-                            else -> MaterialTheme.colorScheme.surface })) {
-                        Column(Modifier.padding(10.dp)) {
-                            Text(when(m.role){"user"->"אתה";"step"->"כלי";else->"עוזר"}, style = MaterialTheme.typography.labelMedium)
-                            Text(m.text)
+                    val isUser = m.role == "user"
+                    Row(Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (isUser) Arrangement.Start else Arrangement.End) {
+                        Column(Modifier.fillMaxWidth(if (m.role == "step") 0.72f else 0.82f)
+                            .background(when (m.role) {
+                                "user" -> MaterialTheme.colorScheme.primary
+                                "step" -> MaterialTheme.colorScheme.surfaceVariant
+                                else -> MaterialTheme.colorScheme.surface },
+                                RoundedCornerShape(
+                                    topStart = 26.dp, topEnd = 26.dp,
+                                    bottomStart = if (isUser) 8.dp else 26.dp,
+                                    bottomEnd = if (isUser) 26.dp else 8.dp))
+                            .padding(horizontal = 16.dp, vertical = 11.dp)) {
+                            Text(when(m.role){"user"->"אתה";"step"->"כלי";else->"עוזר"},
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                                    else MaterialTheme.colorScheme.secondary)
+                            Text(m.text, color = if (isUser) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurface)
                         }
                     }
                 }
@@ -219,10 +256,14 @@ fun App(ctx: Context) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { job?.cancel(); Gate.answer(false); busy = false }) { Text("עצור") }
             }
-            Row {
-                OutlinedTextField(input, { input = it }, label = { Text("הודעה") }, modifier = Modifier.weight(1f))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(input, { input = it }, label = { Text("הודעה") },
+                    shape = RoundedCornerShape(50), modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
-                Button(enabled = !busy && input.isNotBlank(), onClick = {
+                Button(enabled = !busy && input.isNotBlank(),
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
+                    onClick = {
                     val text = input.trim(); input = ""; msgs.add(Msg("user", text)); busy = true
                     job = scope.launch {
                         try {
