@@ -161,9 +161,9 @@ fun App(ctx: Context) {
             if (Audit.log.isEmpty()) Text("היומן ריק")
         } else if (tab == 1) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(model, { model = it }, label = { Text("מודל") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             Button(onClick = {
                 prefs.edit().putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
