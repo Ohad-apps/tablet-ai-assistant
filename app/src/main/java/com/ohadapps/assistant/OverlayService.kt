@@ -46,6 +46,7 @@ class OverlayService : Service() {
     private lateinit var stopBtn: Button
 
     private lateinit var statusView: TextView
+    private lateinit var planView: TextView
     private lateinit var replyScroll: ScrollView
     private lateinit var replyView: TextView
     private lateinit var input: EditText
@@ -75,6 +76,11 @@ class OverlayService : Service() {
     }
     private val gatePoll = object : Runnable {
         override fun run() {
+            if (::planView.isInitialized) {
+                val plan = PlanState.render()
+                planView.text = plan
+                planView.visibility = if (plan.isBlank()) View.GONE else View.VISIBLE
+            }
             val pending = Gate.pending
             if (pending != null && expanded) {
                 approvalText.text = "אישור פעולה: $pending"
@@ -129,6 +135,13 @@ class OverlayService : Service() {
             text = ""; textSize = 13f; setTextColor(0xFFF2F7F3.toInt())
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(18), 0, dp(18), dp(4))
+            visibility = View.GONE
+        }
+        planView = TextView(this).apply {
+            text = ""; textSize = 14f; setTextColor(0xFFE4EFE6.toInt())
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(18), dp(4), dp(18), dp(6))
+            background = pillBg(0xFF33473B.toInt(), 22)
             visibility = View.GONE
         }
         replyView = TextView(this).apply {
@@ -227,6 +240,7 @@ class OverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             addView(statusView)
+            addView(planView)
             addView(stopBtn)
             addView(replyScroll)
             addView(approvalRow)
@@ -342,7 +356,7 @@ class OverlayService : Service() {
             try {
                 val reply = withContext(Dispatchers.IO) {
                     agent(this@OverlayService, base, key, model, snapshot) { step ->
-                        scope.launch { setStatus(step.take(90)) }
+                        scope.launch { if (!step.contains("\n")) setStatus(step.take(90)) }
                     }
                 }
                 history.add(Msg("assistant", reply))
