@@ -89,8 +89,8 @@ suspend fun AssistantAccessibilityService.captureScreen(ctx: android.content.Con
     val bmp = kotlinx.coroutines.suspendCancellableCoroutine<android.graphics.Bitmap?> { cont ->
         takeScreenshot(android.view.Display.DEFAULT_DISPLAY,
             java.util.concurrent.Executors.newSingleThreadExecutor(),
-            object : TakeScreenshotCallback {
-                override fun onSuccess(r: ScreenshotResult) {
+            object : AccessibilityService.TakeScreenshotCallback {
+                override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
                     val hb = r.hardwareBuffer
                     val b = android.graphics.Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
                         ?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
@@ -99,11 +99,30 @@ suspend fun AssistantAccessibilityService.captureScreen(ctx: android.content.Con
                 override fun onFailure(code: Int) { cont.resumeWith(Result.success(null)) }
             })
     } ?: return null
-    val scale = minOf(1f, 1280f / maxOf(bmp.width, bmp.height))
+    val scale = minOf(1f, 1000f / maxOf(bmp.width, bmp.height))
     val scaled = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(
         bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+    // Set-of-Mark: numbered boxes around accessibility elements, numbers
+    // match the tree indices the model clicks by.
+    val marked = scaled.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+    val canvas = android.graphics.Canvas(marked)
+    val boxPaint = android.graphics.Paint().apply {
+        color = 0xFF00E676.toInt(); style = android.graphics.Paint.Style.STROKE; strokeWidth = 3f }
+    val bgPaint = android.graphics.Paint().apply { color = 0xFF00E676.toInt() }
+    val textPaint = android.graphics.Paint().apply {
+        color = android.graphics.Color.BLACK; textSize = 26f; isFakeBoldText = true }
+    for (n in AssistantAccessibilityService.lastNodes) {
+        if (!n.clickable && !n.editable && n.text.isBlank() && n.desc.isBlank()) continue
+        val l = n.bounds.left * scale; val t = n.bounds.top * scale
+        val r = n.bounds.right * scale; val b = n.bounds.bottom * scale
+        if (r - l < 4 || b - t < 4) continue
+        canvas.drawRect(l, t, r, b, boxPaint)
+        val label = n.index.toString()
+        canvas.drawRect(l, maxOf(0f, t - 30f), l + textPaint.measureText(label) + 10f, t, bgPaint)
+        canvas.drawText(label, l + 5f, maxOf(24f, t - 6f), textPaint)
+    }
     val out = java.io.ByteArrayOutputStream()
-    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
+    marked.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
     val bytes = out.toByteArray()
     // Overwrite the single local copy every capture; no cloud storage.
     runCatching { java.io.File(ctx.filesDir, "last_screen.jpg").writeBytes(bytes) }
