@@ -124,6 +124,9 @@ object Audit {
     }
 }
 
+fun screenshotsOn(ctx: Context): Boolean =
+    ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("screenshots_on", true)
+
 val BLOCKED = listOf("bank", "paypal", "bit", "paybox", "leumi", "hapoalim", "discount", "mizrahi", "wallet")
 
 data class Msg(val role: String, val text: String)
@@ -143,6 +146,7 @@ fun App(ctx: Context) {
     var job by remember { mutableStateOf<Job?>(null) }
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
+    var shotsOn by remember { mutableStateOf(prefs.getBoolean("screenshots_on", true)) }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
@@ -224,6 +228,21 @@ fun App(ctx: Context) {
                 }
                 Switch(checked = noAsk, onCheckedChange = {
                     noAsk = it; prefs.edit().putBoolean("no_ask", it).apply()
+                })
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                    .padding(horizontal = 18.dp, vertical = 8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("צילומי מסך", style = MaterialTheme.typography.titleMedium)
+                    Text(if (shotsOn) "פעיל: צילום עם מספרים מוצלב עם מבנה המסך — מדויק יותר, איטי יותר."
+                        else "כבוי: מבנה מסך בלבד — מהיר יותר, בלי תמונה למודל הראייה.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = shotsOn, onCheckedChange = {
+                    shotsOn = it; prefs.edit().putBoolean("screenshots_on", it).apply()
                 })
             }
             Spacer(Modifier.height(16.dp))
@@ -642,9 +661,13 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             }
             "read_screen" -> {
                 val tree = svc!!.readScreen()
-                val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
-                if (shot == null) tree + "\n(צילום מסך לא זמין)"
-                else tree + "\n[SCREENSHOT_ATTACHED]" }
+                if (!screenshotsOn(ctx))
+                    tree + "\n(צילומי מסך כבויים בהגדרות — מבנה מסך בלבד, בלי תמונה. לחץ לפי אינדקס/תווית בעץ.)"
+                else {
+                    val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
+                    if (shot == null) tree + "\n(צילום מסך לא זמין — ממשיך לפי מבנה המסך בלבד)"
+                    else tree + "\n[SCREENSHOT_ATTACHED]"
+                } }
             "mark_step" -> PlanState.mark(ctx, args.optInt("index", -1), args.optString("status", "done"), args.optString("evidence"))
             "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
                 "נשמר בזיכרון" else "לא נשמר (ריק או רגיש)"
@@ -671,7 +694,7 @@ suspend fun agent(ctx: Context, base: String, key: String, model: String, histor
         while (true) {
             val svc = AssistantAccessibilityService.instance
             val pkg = svc?.currentPackage()?.lowercase() ?: ""
-            if (svc != null && BLOCKED.none { it in pkg })
+            if (screenshotsOn(ctx) && svc != null && BLOCKED.none { it in pkg })
                 runCatching { svc.captureScreen(ctx) }
             kotlinx.coroutines.delay(4000)
         }
@@ -713,7 +736,7 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
     val b64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
     val content = JSONArray()
         .put(JSONObject().put("type", "text").put("text",
-            "Screenshot of an Android tablet with Set-of-Mark numbered green boxes. Each number is an element index. List relevant numbered elements: number + what it is (Hebrew if visible). The agent will click by number (click_element index). Also note important visible items without a box with normalized 0..1000 coordinates for click_at. Accessibility tree:\n" + tree.take(3000)))
+            "Screenshot of an Android tablet with Set-of-Mark numbered green boxes, PLUS the accessibility tree below. The numbers in the image and the [index] entries in the tree are the SAME elements from one snapshot - cross-reference them: for each relevant element give number + tree label + what the pixels actually show (Hebrew if visible). Explicitly flag any MISMATCH where the tree label does not match what is drawn at that number, and any important visible item that has NO box (give normalized 0..1000 coordinates for click_at). The agent clicks by number (click_element index) when image and tree agree. Accessibility tree:\n" + tree.take(3000)))
         .put(JSONObject().put("type", "image_url").put("image_url",
             JSONObject().put("url", "data:image/jpeg;base64,$b64")))
     val visionModel = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -769,6 +792,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "מיפוי שמות: פתקים/הערות = Samsung Notes, יומן/לוח שנה = Calendar של סמסונג (לא יומן הביקורת של האפליקציה הזו), גלריה/תמונות = Gallery, מצלמה = Camera, הגדרות = Settings, קבצים/הקבצים שלי = My Files, שעון = Clock, מחשבון = Calculator, הודעות = Messages, טלפון = Phone, אנשי קשר = Contacts, דפדפן/אינטרנט = Samsung Internet או Chrome, חנות = Play Store, מפות = Maps, מייל = Gmail, יוטיוב = YouTube, וואטסאפ = WhatsApp. " +
         "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה. " +
         "Samsung Notes: בפתק חדש שדה הכותרת נמצא למעלה ומסומן 'כותרת'. לחץ עליו תמיד לפי האינדקס שלו בעץ המסך (click_element על האלמנט שכתוב בו כותרת), לא לפי קואורדינטות, הקלד את הכותרת, קרא מסך וודא שהטקסט שהקלדת מופיע בשדה לפני שאתה ממשיך לגוף או לשמירה. " +
+        "צילומי מסך: אם המשתמש כיבה אותם בהגדרות תקבל רק עץ מסך — עבוד לפי אינדקסים ותוויות, זה מהיר יותר. אם הם פעילים תקבל גם ניתוח ראייה של צילום ממוספר (Set-of-Mark) שמוצלב עם העץ: המספר בתמונה הוא האינדקס בעץ. הצלב תמיד בין השניים לפני לחיצה, ואם הם לא מסכימים קרא מסך שוב במקום לנחש. " +
         "בכלל: העדף תמיד לחיצה לפי אינדקס של אלמנט מתויג בעץ על פני click_at בקואורדינטות; קואורדינטות רק למה שאין לו אלמנט בעץ. " +
         "הרבה פקדים לא נראים כמו כפתור — הם פשוט טקסט לחיץ או תווית. לפני שאתה מחפש כפתור בתמונה, חפש בעץ המסך לפי טקסט ו-contentDescription את המילה שאתה צריך (למשל כותרת, שמור, חדש, חיפוש) ולחץ על האינדקס שלה, גם אם היא לא נראית כמו כפתור." +
         AgentMemory.promptBlock(ctx) +
@@ -859,7 +883,8 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                 onStep("מסתכל על המסך…")
                 val vision = visionDescribe(ctx, base, key, result.substringBefore("[SCREENSHOT_ATTACHED]"))
                 result = result.replace("[SCREENSHOT_ATTACHED]",
-                    if (vision != null) "\nניתוח ראייה (צילום מסך):\n$vision" else "(שרת הראייה לא זמין כרגע, ממשיך לפי מבנה המסך בלבד)")
+                    if (vision != null) "\nניתוח ראייה מוצלב עם מבנה המסך (המספרים בתמונה = האינדקסים בעץ):\n$vision\nהצלבה: כשיש הסכמה בין התמונה לעץ לחץ click_element לפי האינדקס. אם יש אי-התאמה בין תווית בעץ למה שמצויר, אל תנחש — קרא read_screen שוב. click_at בקואורדינטות רק למה שאין לו תיבה/אלמנט."
+                    else "(שרת הראייה לא זמין כרגע, ממשיך לפי מבנה המסך בלבד)")
             }
             onStep(humanDone(name, result))
             if (name == "mark_step") onStep(PlanState.render())
