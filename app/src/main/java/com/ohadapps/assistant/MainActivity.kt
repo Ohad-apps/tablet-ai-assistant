@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
@@ -45,7 +47,23 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                MaterialTheme(
+                        colorScheme = if (isSystemInDarkTheme()) darkColorScheme(
+                            primary = Color(0xFFA5D6A7), onPrimary = Color(0xFF102015),
+                            primaryContainer = Color(0xFF2E7D32), onPrimaryContainer = Color(0xFFE8F5E9),
+                            secondary = Color(0xFF81C784), background = Color(0xFF0E1A10),
+                            surface = Color(0xFF1B2E1F), onSurface = Color(0xFFE8F5E9),
+                            surfaceVariant = Color(0xFF24402A), onSurfaceVariant = Color(0xFFC8E6C9))
+                        else lightColorScheme(
+                            primary = Color(0xFF2E7D32), onPrimary = Color.White,
+                            primaryContainer = Color(0xFFC8E6C9), onPrimaryContainer = Color(0xFF1B5E20),
+                            secondary = Color(0xFF66BB6A), background = Color(0xFFF1F8E9),
+                            surface = Color.White, onSurface = Color(0xFF1B2E1F),
+                            surfaceVariant = Color(0xFFE8F5E9), onSurfaceVariant = Color(0xFF33691E)),
+                        shapes = Shapes(
+                            extraSmall = RoundedCornerShape(12.dp), small = RoundedCornerShape(16.dp),
+                            medium = RoundedCornerShape(20.dp), large = RoundedCornerShape(26.dp),
+                            extraLarge = RoundedCornerShape(32.dp))) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App(this) }
                 }
             }
@@ -120,7 +138,8 @@ fun App(ctx: Context) {
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("עוזר AI לטאבלט", style = MaterialTheme.typography.headlineMedium)
+        Text("🌿 עוזר AI לטאבלט", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+        Text("עוזר אישי שפועל באישורך", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
         Row {
             Button(onClick = { tab = 0 }, Modifier.padding(end = 8.dp)) { Text("צ׳אט") }
             OutlinedButton(onClick = { tab = 1 }, Modifier.padding(end = 8.dp)) { Text("הגדרות") }
@@ -167,9 +186,22 @@ fun App(ctx: Context) {
                 OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה בועה") }
             }
         } else {
+            if (apiKey.isBlank()) {
+                Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("ברוך הבא 🌿", style = MaterialTheme.typography.titleMedium)
+                        Text("1. הדבק מפתח API בהגדרות\n2. הפעל נגישות כדי שאוכל לקרוא מסך ולפעול\n3. כל פעולה רגישה תבקש את אישורך")
+                    }
+                }
+            }
             LazyColumn(Modifier.weight(1f)) {
                 items(msgs) { m ->
-                    Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Card(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        colors = CardDefaults.cardColors(containerColor = when (m.role) {
+                            "user" -> MaterialTheme.colorScheme.primaryContainer
+                            "step" -> MaterialTheme.colorScheme.surfaceVariant
+                            else -> MaterialTheme.colorScheme.surface })) {
                         Column(Modifier.padding(10.dp)) {
                             Text(when(m.role){"user"->"אתה";"step"->"כלי";else->"עוזר"}, style = MaterialTheme.typography.labelMedium)
                             Text(m.text)
