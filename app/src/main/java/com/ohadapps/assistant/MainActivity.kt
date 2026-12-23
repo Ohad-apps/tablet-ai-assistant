@@ -227,6 +227,20 @@ fun App(ctx: Context) {
                 })
             }
             Spacer(Modifier.height(16.dp))
+            var memoryEntries by remember { mutableStateOf(AgentMemory.load(ctx)) }
+            Text("זיכרון הסוכן", style = MaterialTheme.typography.titleMedium)
+            Text("מה שהסוכן למד במכשיר: שמות אפליקציות, תהליכים שהצליחו והעדפות. בלי מידע רגיש.",
+                style = MaterialTheme.typography.bodySmall)
+            if (memoryEntries.isEmpty()) Text("הזיכרון ריק עדיין.")
+            else memoryEntries.forEach { entry ->
+                Text("• $entry", Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp, vertical = 7.dp))
+            }
+            if (memoryEntries.isNotEmpty()) OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                AgentMemory.clear(ctx); memoryEntries = emptyList()
+            }) { Text("נקה זיכרון") }
+            Spacer(Modifier.height(16.dp))
             Text(if (AssistantAccessibilityService.instance != null) "שירות נגישות: פעיל ✓" else "שירות נגישות: כבוי")
             OutlinedButton(onClick = {
                 ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -312,6 +326,33 @@ fun App(ctx: Context) {
 }
 
 
+
+// Small persistent on-device agent memory: app names/locations, successful
+// flows, user preferences. No sensitive data (blocked keywords), capped.
+object AgentMemory {
+    private val BLOCKED_WORDS = listOf("סיסמה", "password", "מפתח", "api key", "otp", "קוד אימות",
+        "בנק", "bank", "אשראי", "credit", "תעודת זהות", "חשבון")
+    fun load(ctx: Context): List<String> =
+        ctx.getSharedPreferences("memory", Context.MODE_PRIVATE)
+            .getString("entries", "")?.lines()?.filter { it.isNotBlank() } ?: emptyList()
+    fun add(ctx: Context, entry: String): Boolean {
+        val e = entry.trim().replace("\n", " ").take(200)
+        if (e.isBlank() || BLOCKED_WORDS.any { it in e.lowercase() }) return false
+        val cur = load(ctx).filter { it != e }
+        val next = (cur + e).takeLast(50)
+        ctx.getSharedPreferences("memory", Context.MODE_PRIVATE).edit()
+            .putString("entries", next.joinToString("\n")).apply()
+        return true
+    }
+    fun clear(ctx: Context) = ctx.getSharedPreferences("memory", Context.MODE_PRIVATE)
+        .edit().remove("entries").apply()
+    fun promptBlock(ctx: Context): String {
+        val entries = load(ctx)
+        if (entries.isEmpty()) return ""
+        return " זיכרון מהמכשיר (מה שלמדת בעבר, השתמש בזה): " + entries.joinToString("; ") + "."
+    }
+}
+
 val TOOLS_JSON = """
 [{"type":"function","function":{"name":"launch_app","description":"Open an installed app by Hebrew or English name or package. Call this directly with the name the user said (e.g. יוטיוב, דפדפן); do NOT call list_apps first to check if it exists.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
 {"type":"function","function":{"name":"list_apps","description":"Search installed launchable apps. Always pass query (Hebrew or English, e.g. יוטיוב) when looking for a specific app; empty query lists all.","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}},
@@ -324,6 +365,7 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"scroll","description":"Scroll screen up or down","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}}},
 {"type":"function","function":{"name":"press_back","description":"Press Android back","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"press_home","description":"Press Android home","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"remember","description":"Save a small non-sensitive fact to on-device memory: user preference, app name/location learned, or a flow that worked. Never save passwords, keys, codes, banking or personal IDs.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -455,7 +497,9 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 val resolvedPkg = launch?.component?.packageName?.lowercase() ?: ""
                 if (BLOCKED.any { it in resolvedPkg }) { Audit.add(ctx, "נחסם פתיחה: $resolvedPkg"); return "חסום: אפליקציה רגישה. לא פותח." }
                 if (launch == null) "לא נמצאה אפליקציה: $q"
-                else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch); "נפתחה: $label" }
+                else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch)
+                    AgentMemory.add(ctx, "אפליקציה: $q = $label ($resolvedPkg)")
+                    "נפתחה: $label" }
             }
             "search_files" -> {
                 val q = args.optString("query")
@@ -480,6 +524,8 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
                 if (shot == null) tree + "\n(צילום מסך לא זמין)"
                 else tree + "\n[SCREENSHOT_ATTACHED]" }
+            "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
+                "נשמר בזיכרון" else "לא נשמר (ריק או רגיש)"
             "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
             else -> "כלי לא מוכר: $name"
         }
@@ -524,6 +570,7 @@ fun humanStatus(name: String, args: JSONObject): String = when (name) {
     "open_url" -> "פותח קישור…"
     "search_files" -> "מחפש קבצים…"
     "device_info" -> "בודק את המכשיר…"
+    "remember" -> "זוכר…"
     else -> "עובד…"
 }
 fun humanDone(name: String, result: String): String = when {
@@ -582,7 +629,9 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "אתה עוזר AI על טאבלט סמסונג (${Build.MANUFACTURER} ${Build.MODEL}, One UI, ממשק בעברית, לרוחב). ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים. " +
         "חשוב: לפני כל חיפוש, תרגם בעצמך שם אפליקציה בעברית לאפליקציית סמסונג המתאימה וקרא ישירות ל-launch_app עם השם המקורי; אל תבדוק קודם ב-list_apps ואל תסיק שאפליקציה לא מותקנת מרשימה חלקית. " +
         "מיפוי שמות: פתקים/הערות = Samsung Notes, יומן/לוח שנה = Calendar של סמסונג (לא יומן הביקורת של האפליקציה הזו), גלריה/תמונות = Gallery, מצלמה = Camera, הגדרות = Settings, קבצים/הקבצים שלי = My Files, שעון = Clock, מחשבון = Calculator, הודעות = Messages, טלפון = Phone, אנשי קשר = Contacts, דפדפן/אינטרנט = Samsung Internet או Chrome, חנות = Play Store, מפות = Maps, מייל = Gmail, יוטיוב = YouTube, וואטסאפ = WhatsApp. " +
-        "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה."))
+        "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה." +
+        AgentMemory.promptBlock(ctx) +
+        " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
