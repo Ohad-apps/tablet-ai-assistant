@@ -17,7 +17,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - run: gradle assembleDebug 2>&1 | tail -80
+      - run: gradle assembleDebug > build.log 2>&1; ec=$?; grep -E "FAILURE|What went wrong|requires|error:|e: " -A3 build.log | head -40; exit $ec
       - uses: actions/upload-artifact@v4
         with:
           name: tablet-assistant-apk
