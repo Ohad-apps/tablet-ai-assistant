@@ -105,6 +105,12 @@ fun App(ctx: Context) {
                 tab = 0
             }) { Text("שמור") }
             Text("המפתח מוצפן ב־Android Keystore ולא נשמר כטקסט גלוי.")
+            Spacer(Modifier.height(16.dp))
+            Text(if (AssistantAccessibilityService.instance != null) "שירות נגישות: פעיל ✓" else "שירות נגישות: כבוי")
+            OutlinedButton(onClick = {
+                ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }) { Text("פתח הגדרות נגישות") }
         } else {
             LazyColumn(Modifier.weight(1f)) {
                 items(msgs) { m ->
@@ -143,6 +149,7 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"list_apps","description":"List installed launchable apps","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"search_files","description":"Search files on device by name","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
 {"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
+{"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree (accessibility). Use before clicking.","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -186,6 +193,8 @@ fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 "נפתח: $url"
             }
+            "read_screen" -> AssistantAccessibilityService.instance?.readScreen()
+                ?: "שירות הנגישות לא פעיל. בקש מהמשתמש להפעיל אותו בהגדרות האפליקציה."
             "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
             else -> "כלי לא מוכר: $name"
         }
