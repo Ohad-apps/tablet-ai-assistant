@@ -142,9 +142,7 @@ fun App(ctx: Context) {
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<Job?>(null) }
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
-    var checking by remember { mutableStateOf(false) }
     var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
-    val availability = remember { mutableStateListOf<Pair<String, String>>() }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
@@ -197,40 +195,6 @@ fun App(ctx: Context) {
             Text("מודל נוכחי: $model", style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(10.dp))
-            Button(enabled = !checking, shape = RoundedCornerShape(50),
-                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 13.dp),
-                onClick = {
-                    checking = true; availability.clear()
-                    scope.launch {
-                        val results = withContext(Dispatchers.IO) { pingChain(baseUrl, apiKey) }
-                        availability.addAll(results.map { it.first to it.second })
-                        val best = results.firstOrNull { it.third }
-                        if (best != null) {
-                            model = best.first.substringAfter("· ").trim()
-                            prefs.edit().putString("model", model)
-                                .putString("base", baseUrl.trim())
-                                .putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
-                                .apply()
-                        }
-                        checking = false
-                    }
-                }) { Text(if (checking) "בודק זמינות…" else "בדיקת זמינות סוכנים — רשימה סטנדרטית") }
-            if (checking) { Spacer(Modifier.height(8.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            availability.forEach { (name, status) ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (status.startsWith("✓")) "🟢" else "🔴")
-                    Spacer(Modifier.width(8.dp))
-                    Text(name, Modifier.weight(1f))
-                    Text(status, style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            if (availability.isNotEmpty())
-                Text("נבחר אוטומטית הזמין הגבוה ביותר ברשימה.",
-                    style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(12.dp))
             OutlinedButton(shape = RoundedCornerShape(50),
                 onClick = { manualOpen = !manualOpen }) { Text("הכנס ידנית") }
             Spacer(Modifier.height(8.dp))
@@ -523,8 +487,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
 }
 
 
-// Standard chain: highest first. Ping = streaming "hi", no thinking,
-// available only if first token arrives within 5 seconds.
+// Fallback chain for transient 503s: highest first.
 val CHAIN = listOf(
     "Kimi" to "moonshotai/kimi-k3.1-pro",
     "GLM" to "z-ai/glm-5.3-flash",
@@ -532,42 +495,6 @@ val CHAIN = listOf(
     "MiniMax" to "minimaxai/minimax-m3.1-flash",
     "Inkling" to "thinkingmachines/inkling-2-small"
 )
-fun pingChain(base: String, key: String): List<Triple<String, String, Boolean>> {
-    if (key.isBlank()) return CHAIN.map { Triple("${it.first} · ${it.second}", "✗ חסר מפתח", false) }
-    val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS).build()
-    return CHAIN.map { (name, modelId) ->
-        val label = "$name · $modelId"
-        val started = System.currentTimeMillis()
-        try {
-            val body = JSONObject().put("model", modelId).put("stream", true)
-                .put("max_tokens", 8)
-                .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-                .put("messages", JSONArray().put(
-                    JSONObject().put("role", "user").put("content", "hi")))
-            val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
-                .header("Authorization", "Bearer $key")
-                .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-            client.newCall(req).execute().use { r ->
-                if (r.code !in 200..299) return@map Triple(label, "✗ HTTP ${r.code}", false)
-                val src = r.body?.source() ?: return@map Triple(label, "✗ ריק", false)
-                // first SSE data line with content/reasoning = first token
-                while (true) {
-                    val line = src.readUtf8Line() ?: break
-                    if (System.currentTimeMillis() - started > 5000)
-                        return@map Triple(label, "✗ אין טוקן ראשון תוך 5 שניות", false)
-                    if (line.startsWith("data:") && line.length > 12 && !line.contains("[DONE]")) {
-                        val secs = (System.currentTimeMillis() - started) / 1000.0
-                        return@map Triple(label, "✓ זמין (${"%.1f".format(secs)} שנ׳)", true)
-                    }
-                }
-                Triple(label, "✗ אין טוקן ראשון", false)
-            }
-        } catch (e: Exception) {
-            Triple(label, "✗ ${e.javaClass.simpleName}", false)
-        }
-    }
-}
 
 suspend fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     // Active screen mirroring during the run: capture every 4s, overwrite the
@@ -693,7 +620,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                     Audit.add(ctx, "מעבר מודל בגלל $code: $next")
                     return@repeat
                 }
-                return "השרת של המודל לא זמין כרגע (שגיאה $code). זה לא המכשיר שלך. נסה שוב בעוד דקה, או בדוק זמינות סוכנים בהגדרות."
+                return "השרת של המודל לא זמין כרגע (שגיאה $code). זה לא המכשיר שלך. נסה שוב בעוד דקה, או החלף מודל בהגדרות."
             }
             if (code == 422) return "הבקשה נדחתה על ידי מסנן הבטיחות של הספק. נסה לנסח אחרת או להחליף מודל בהגדרות."
             if (code == 401 || code == 403) return "המפתח נדחה (שגיאה $code). בדוק את מפתח ה-API בהגדרות."
