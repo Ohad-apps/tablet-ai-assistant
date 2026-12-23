@@ -142,6 +142,7 @@ fun App(ctx: Context) {
     var job by remember { mutableStateOf<Job?>(null) }
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var checking by remember { mutableStateOf(false) }
+    var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
     val availability = remember { mutableStateListOf<Pair<String, String>>() }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
@@ -243,6 +244,20 @@ fun App(ctx: Context) {
                 tab = 0
             }) { Text("שמור") }
             Text("המפתח מוצפן ב־Android Keystore ולא נשמר כטקסט גלוי.")
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                    .padding(horizontal = 18.dp, vertical = 8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("אל תשאל אותי", style = MaterialTheme.typography.titleMedium)
+                    Text("בלי בקשות אישור — רק סימון לחיצה על המסך. חסימת בנקים נשארת.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = noAsk, onCheckedChange = {
+                    noAsk = it; prefs.edit().putBoolean("no_ask", it).apply()
+                })
             }
             Spacer(Modifier.height(16.dp))
             Text(if (AssistantAccessibilityService.instance != null) "שירות נגישות: פעיל ✓" else "שירות נגישות: כבוי")
@@ -391,9 +406,15 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             "launch_app" -> "פתיחת אפליקציה: ${args.optString("name")}"
             else -> "פתיחת קישור: ${args.optString("url")}"
         }
-        Audit.add(ctx, "בקשת אישור: $desc")
-        if (!Gate.ask(desc)) { Audit.add(ctx, "נדחה: $desc"); return "המשתמש דחה את הפעולה: $desc" }
-        Audit.add(ctx, "אושר: $desc")
+        val noAsk = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getBoolean("no_ask", false)
+        if (noAsk) {
+            Audit.add(ctx, "בלי אישור (אל תשאל אותי): $desc")
+        } else {
+            Audit.add(ctx, "בקשת אישור: $desc")
+            if (!Gate.ask(desc)) { Audit.add(ctx, "נדחה: $desc"); return "המשתמש דחה את הפעולה: $desc" }
+            Audit.add(ctx, "אושר: $desc")
+        }
     }
     val svc = AssistantAccessibilityService.instance
     if (name in listOf("click_element", "click_at", "type_text", "scroll", "press_back", "press_home", "read_screen")) {
