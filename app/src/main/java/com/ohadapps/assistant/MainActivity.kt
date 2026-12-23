@@ -140,6 +140,9 @@ fun App(ctx: Context) {
     val msgs = remember { mutableStateListOf<Msg>() }
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<Job?>(null) }
+    var manualOpen by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    val availability = remember { mutableStateListOf<Pair<String, String>>() }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
@@ -189,16 +192,58 @@ fun App(ctx: Context) {
             else OutlinedButton(onClick = { Audit.log.clear(); ctx.getSharedPreferences("audit", Context.MODE_PRIVATE).edit().remove("log").apply() }) { Text("נקה יומן") }
         } else if (tab == 1) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            Text("מודל נוכחי: $model", style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(10.dp))
+            Button(enabled = !checking, shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 13.dp),
+                onClick = {
+                    checking = true; availability.clear()
+                    scope.launch {
+                        val results = withContext(Dispatchers.IO) { pingChain(baseUrl, apiKey) }
+                        availability.addAll(results.map { it.first to it.second })
+                        val best = results.firstOrNull { it.third }
+                        if (best != null) {
+                            model = best.first.substringAfter("· ").trim()
+                            prefs.edit().putString("model", model)
+                                .putString("base", baseUrl.trim())
+                                .putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
+                                .apply()
+                        }
+                        checking = false
+                    }
+                }) { Text(if (checking) "בודק זמינות…" else "בדיקת זמינות סוכנים — רשימה סטנדרטית") }
+            if (checking) { Spacer(Modifier.height(8.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            availability.forEach { (name, status) ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)
+                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (status.startsWith("✓")) "🟢" else "🔴")
+                    Spacer(Modifier.width(8.dp))
+                    Text(name, Modifier.weight(1f))
+                    Text(status, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (availability.isNotEmpty())
+                Text("נבחר אוטומטית הזמין הגבוה ביותר ברשימה.",
+                    style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(shape = RoundedCornerShape(50),
+                onClick = { manualOpen = !manualOpen }) { Text("הכנס ידנית") }
+            Spacer(Modifier.height(8.dp))
+            if (manualOpen || apiKey.isBlank()) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(model, { model = it }, label = { Text("מודל") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
-            Button(onClick = {
+            Button(shape = RoundedCornerShape(50), onClick = {
                 prefs.edit().putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
                     .putString("base", baseUrl.trim()).putString("model", model.trim()).apply()
                 tab = 0
             }) { Text("שמור") }
             Text("המפתח מוצפן ב־Android Keystore ולא נשמר כטקסט גלוי.")
+            }
             Spacer(Modifier.height(16.dp))
             Text(if (AssistantAccessibilityService.instance != null) "שירות נגישות: פעיל ✓" else "שירות נגישות: כבוי")
             OutlinedButton(onClick = {
@@ -417,6 +462,53 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
     } catch (e: Exception) { "שגיאת כלי $name: ${e.message}" }
 }
 
+
+// Standard chain: highest first. Ping = streaming "hi", no thinking,
+// available only if first token arrives within 5 seconds.
+val CHAIN = listOf(
+    "Kimi" to "moonshotai/kimi-k3.1-pro",
+    "GLM" to "z-ai/glm-5.3-flash",
+    "Step" to "stepfun-ai/step-5-preview",
+    "MiniMax" to "minimaxai/minimax-m3.1-flash",
+    "Inkling" to "thinkingmachines/inkling-2-small"
+)
+fun pingChain(base: String, key: String): List<Triple<String, String, Boolean>> {
+    if (key.isBlank()) return CHAIN.map { Triple("${it.first} · ${it.second}", "✗ חסר מפתח", false) }
+    val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS).build()
+    return CHAIN.map { (name, modelId) ->
+        val label = "$name · $modelId"
+        val started = System.currentTimeMillis()
+        try {
+            val body = JSONObject().put("model", modelId).put("stream", true)
+                .put("max_tokens", 8)
+                .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+                .put("messages", JSONArray().put(
+                    JSONObject().put("role", "user").put("content", "hi")))
+            val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+                .header("Authorization", "Bearer $key")
+                .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+            client.newCall(req).execute().use { r ->
+                if (r.code !in 200..299) return@map Triple(label, "✗ HTTP ${r.code}", false)
+                val src = r.body?.source() ?: return@map Triple(label, "✗ ריק", false)
+                // first SSE data line with content/reasoning = first token
+                while (true) {
+                    val line = src.readUtf8Line() ?: break
+                    if (System.currentTimeMillis() - started > 5000)
+                        return@map Triple(label, "✗ אין טוקן ראשון תוך 5 שניות", false)
+                    if (line.startsWith("data:") && line.length > 12 && !line.contains("[DONE]")) {
+                        val secs = (System.currentTimeMillis() - started) / 1000.0
+                        return@map Triple(label, "✓ זמין (${"%.1f".format(secs)} שנ׳)", true)
+                    }
+                }
+                Triple(label, "✗ אין טוקן ראשון", false)
+            }
+        } catch (e: Exception) {
+            Triple(label, "✗ ${e.javaClass.simpleName}", false)
+        }
+    }
+}
+
 suspend fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
@@ -426,8 +518,10 @@ suspend fun agent(ctx: Context, base: String, key: String, model: String, histor
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
-    repeat(8) {
+    var useReasoning = true
+    repeat(10) {
         val body = JSONObject().put("model", model).put("messages", messages).put("stream", false)
+        if (useReasoning) body.put("reasoning_effort", "low")
         if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
         val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
             .header("Authorization", "Bearer $key")
@@ -437,6 +531,7 @@ suspend fun agent(ctx: Context, base: String, key: String, model: String, histor
             client.newCall(req).execute().use { r -> code = r.code; respText = r.body?.string() ?: "" }
         } catch (e: Exception) { return "שגיאת רשת: ${e.message}" }
         if (code !in 200..299) {
+            if (useReasoning && respText.contains("reasoning", true)) { useReasoning = false; return@repeat }
             if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
             return "שגיאה $code: ${respText.take(500)}"
         }
