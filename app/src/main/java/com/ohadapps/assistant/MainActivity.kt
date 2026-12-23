@@ -372,7 +372,12 @@ val APP_ALIASES = mapOf(
     "וואטסאפ" to listOf("whatsapp"), "טלגרם" to listOf("telegram"), "אינסטגרם" to listOf("instagram"),
     "פייסבוק" to listOf("facebook"), "שעון" to listOf("clock"), "מחשבון" to listOf("calculator"),
     "קבצים" to listOf("files", "my files"), "הודעות" to listOf("messages", "messaging"),
-    "טלפון" to listOf("phone", "dialer"), "לוח שנה" to listOf("calendar"), "הערות" to listOf("notes"),
+    "טלפון" to listOf("phone", "dialer"), "לוח שנה" to listOf("calendar"), "יומן" to listOf("calendar"),
+    "פתקים" to listOf("samsung notes", "notes"), "הערות" to listOf("samsung notes", "notes"),
+    "פתק" to listOf("samsung notes", "notes"), "אנשי קשר" to listOf("contacts"),
+    "הקבצים שלי" to listOf("my files", "files"), "אינטרנט" to listOf("samsung internet", "internet", "chrome"),
+    "תמונות" to listOf("gallery", "photos"), "מזג אוויר" to listOf("weather"),
+    "מקליט" to listOf("voice recorder"), "תזכורות" to listOf("reminder", "reminders"),
     "ספוטיפיי" to listOf("spotify"), "מוזיקה" to listOf("music", "spotify"), "נטפליקס" to listOf("netflix")
 )
 val KNOWN_PACKAGES = mapOf(
@@ -383,7 +388,23 @@ val KNOWN_PACKAGES = mapOf(
     "מפות" to listOf("com.google.android.apps.maps"), "חנות" to listOf("com.android.vending"),
     "וואטסאפ" to listOf("com.whatsapp"), "טלגרם" to listOf("org.telegram.messenger"),
     "אינסטגרם" to listOf("com.instagram.android"), "פייסבוק" to listOf("com.facebook.katana"),
-    "ספוטיפיי" to listOf("com.spotify.music"), "נטפליקס" to listOf("com.netflix.mediaclient")
+    "ספוטיפיי" to listOf("com.spotify.music"), "נטפליקס" to listOf("com.netflix.mediaclient"),
+    // Samsung (One UI) stock apps: Hebrew name -> Samsung package first
+    "פתקים" to listOf("com.samsung.android.app.notes"), "פתק" to listOf("com.samsung.android.app.notes"),
+    "הערות" to listOf("com.samsung.android.app.notes"), "notes" to listOf("com.samsung.android.app.notes"),
+    "samsung notes" to listOf("com.samsung.android.app.notes"),
+    "יומן" to listOf("com.samsung.android.calendar", "com.google.android.calendar"),
+    "לוח שנה" to listOf("com.samsung.android.calendar", "com.google.android.calendar"),
+    "calendar" to listOf("com.samsung.android.calendar", "com.google.android.calendar"),
+    "גלריה" to listOf("com.sec.android.gallery3d"), "gallery" to listOf("com.sec.android.gallery3d"),
+    "תמונות" to listOf("com.sec.android.gallery3d", "com.google.android.apps.photos"),
+    "מצלמה" to listOf("com.sec.android.app.camera"), "camera" to listOf("com.sec.android.app.camera"),
+    "הגדרות" to listOf("com.android.settings"), "settings" to listOf("com.android.settings"),
+    "קבצים" to listOf("com.sec.android.app.myfiles"), "הקבצים שלי" to listOf("com.sec.android.app.myfiles"),
+    "שעון" to listOf("com.sec.android.app.clockpackage"), "מחשבון" to listOf("com.sec.android.app.popupcalculator"),
+    "הודעות" to listOf("com.samsung.android.messaging"), "טלפון" to listOf("com.samsung.android.dialer"),
+    "אנשי קשר" to listOf("com.samsung.android.contacts", "com.android.contacts"),
+    "אינטרנט" to listOf("com.sec.android.app.sbrowser", "com.android.chrome")
 )
 fun knownPackages(q: String) = KNOWN_PACKAGES[q.trim().lowercase()] ?: emptyList()
 fun launcherApps(ctx: Context): List<Pair<String, String>> {
@@ -607,26 +628,42 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
     val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
         .header("Authorization", "Bearer $key")
         .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-    return runCatching {
-        client.newCall(req).execute().use { r ->
-            if (r.code !in 200..299) null
-            else JSONObject(r.body?.string() ?: "").getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").optString("content").ifBlank { null }
-        }
-    }.getOrNull()
+    // 503 "content safety screening temporarily unavailable" = NVIDIA screening
+    // outage (transient): retry with backoff. 422 = rejected: do not retry same image.
+    for (attempt in 0..2) {
+        val out = runCatching {
+            client.newCall(req).execute().use { r ->
+                val txt = r.body?.string() ?: ""
+                when {
+                    r.code in 200..299 -> JSONObject(txt).getJSONArray("choices").getJSONObject(0)
+                        .getJSONObject("message").optString("content").ifBlank { null } to false
+                    r.code == 503 || r.code == 429 || r.code >= 500 -> null to true
+                    else -> null to false
+                }
+            }
+        }.getOrNull() ?: (null to true)
+        if (out.first != null || !out.second) return out.first
+        if (attempt < 2) Thread.sleep(2000L * (attempt + 1) * (attempt + 1))
+    }
+    return null
 }
 suspend fun agentInner(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
     val messages = JSONArray()
     messages.put(JSONObject().put("role", "system").put("content",
-        "אתה עוזר AI על טאבלט אנדרואיד. ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים. לפתיחת אפליקציה קרא ישירות ל-launch_app עם השם שהמשתמש אמר (עברית או אנגלית); אל תבדוק קודם ב-list_apps ואל תסיק שאפליקציה לא מותקנת מרשימה חלקית."))
+        "אתה עוזר AI על טאבלט סמסונג (${Build.MANUFACTURER} ${Build.MODEL}, One UI, ממשק בעברית, לרוחב). ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים. " +
+        "חשוב: לפני כל חיפוש, תרגם בעצמך שם אפליקציה בעברית לאפליקציית סמסונג המתאימה וקרא ישירות ל-launch_app עם השם המקורי; אל תבדוק קודם ב-list_apps ואל תסיק שאפליקציה לא מותקנת מרשימה חלקית. " +
+        "מיפוי שמות: פתקים/הערות = Samsung Notes, יומן/לוח שנה = Calendar של סמסונג (לא יומן הביקורת של האפליקציה הזו), גלריה/תמונות = Gallery, מצלמה = Camera, הגדרות = Settings, קבצים/הקבצים שלי = My Files, שעון = Clock, מחשבון = Calculator, הודעות = Messages, טלפון = Phone, אנשי קשר = Contacts, דפדפן/אינטרנט = Samsung Internet או Chrome, חנות = Play Store, מפות = Maps, מייל = Gmail, יוטיוב = YouTube, וואטסאפ = WhatsApp. " +
+        "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה."))
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
     var useReasoning = true
-    repeat(10) {
-        val body = JSONObject().put("model", model).put("messages", messages).put("stream", false)
+    var activeModel = model
+    var retries = 0
+    repeat(16) {
+        val body = JSONObject().put("model", activeModel).put("messages", messages).put("stream", false)
         if (useReasoning) body.put("reasoning_effort", "low")
         if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
         val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
@@ -639,8 +676,30 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         if (code !in 200..299) {
             if (useReasoning && respText.contains("reasoning", true)) { useReasoning = false; return@repeat }
             if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
-            return "שגיאה $code: ${respText.take(500)}"
+            if (code == 503 || code == 429 || code >= 500) {
+                // Transient provider outage (e.g. NVIDIA safety screening down):
+                // retry with backoff, then fall back to next chain model.
+                if (retries < 2) {
+                    retries++
+                    onStep("השרת עמוס כרגע, מנסה שוב…")
+                    kotlinx.coroutines.delay(2000L * retries * retries)
+                    return@repeat
+                }
+                val idx = CHAIN.indexOfFirst { it.second == activeModel }
+                val next = CHAIN.getOrNull(idx + 1)?.second
+                if (next != null) {
+                    activeModel = next; retries = 0
+                    onStep("המודל לא עונה, עובר למודל הבא…")
+                    Audit.add(ctx, "מעבר מודל בגלל $code: $next")
+                    return@repeat
+                }
+                return "השרת של המודל לא זמין כרגע (שגיאה $code). זה לא המכשיר שלך. נסה שוב בעוד דקה, או בדוק זמינות סוכנים בהגדרות."
+            }
+            if (code == 422) return "הבקשה נדחתה על ידי מסנן הבטיחות של הספק. נסה לנסח אחרת או להחליף מודל בהגדרות."
+            if (code == 401 || code == 403) return "המפתח נדחה (שגיאה $code). בדוק את מפתח ה-API בהגדרות."
+            return "משהו השתבש מול השרת (שגיאה $code). נסה שוב, ואם זה חוזר החלף מודל בהגדרות."
         }
+        retries = 0
         val message = JSONObject(respText).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
         val toolCalls = message.optJSONArray("tool_calls")
         if (toolCalls == null || toolCalls.length() == 0) {
@@ -659,7 +718,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                 onStep("מסתכל על המסך…")
                 val vision = visionDescribe(ctx, base, key, result.substringBefore("[SCREENSHOT_ATTACHED]"))
                 result = result.replace("[SCREENSHOT_ATTACHED]",
-                    if (vision != null) "\nניתוח ראייה (צילום מסך):\n$vision" else "(ניתוח ראייה לא זמין)")
+                    if (vision != null) "\nניתוח ראייה (צילום מסך):\n$vision" else "(שרת הראייה לא זמין כרגע, ממשיך לפי מבנה המסך בלבד)")
             }
             onStep(humanDone(name, result))
             messages.put(JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id")).put("content", result))
