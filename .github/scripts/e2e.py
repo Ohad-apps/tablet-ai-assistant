@@ -27,9 +27,12 @@ def tap_node(n):
     adb("shell", "input", "tap", str(x), str(y))
 
 def tap_text(label, nodes=None):
-    for n in (nodes or dump()):
-        if label in (n.get("text") or ""):
-            print("tap", label); tap_node(n); return True
+    nodes = nodes or dump()
+    for exact in (True, False):
+        for n in nodes:
+            t = n.get("text") or ""
+            if (t == label) if exact else (label in t):
+                print("tap", label, n.get("bounds")); tap_node(n); return True
     print("NOT FOUND:", label); return False
 
 def tap_first_edit(nodes):
@@ -77,6 +80,12 @@ nodes = dump()
 print("before save texts:", texts(nodes)[:14])
 if not tap_text("שמור", nodes): sys.exit(1)
 time.sleep(2)
+nodes = dump()
+if "שלח" not in texts(nodes):
+    print("save did not navigate, retrying")
+    hide_keyboard(); time.sleep(1)
+    tap_text("שמור")
+    time.sleep(2)
 nodes = dump()
 print("chat texts:", texts(nodes)[:10])
 if not tap_first_edit(nodes): sys.exit(1)
