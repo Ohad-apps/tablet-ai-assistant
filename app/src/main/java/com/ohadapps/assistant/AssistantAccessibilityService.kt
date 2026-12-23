@@ -107,8 +107,8 @@ suspend fun AssistantAccessibilityService.captureScreen(ctx: android.content.Con
     val marked = scaled.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
     val canvas = android.graphics.Canvas(marked)
     val boxPaint = android.graphics.Paint().apply {
-        color = 0xFF00E676.toInt(); style = android.graphics.Paint.Style.STROKE; strokeWidth = 3f }
-    val bgPaint = android.graphics.Paint().apply { color = 0xFF00E676.toInt() }
+        color = 0xFF8FB79C.toInt(); style = android.graphics.Paint.Style.STROKE; strokeWidth = 3f }
+    val bgPaint = android.graphics.Paint().apply { color = 0xFF8FB79C.toInt() }
     val textPaint = android.graphics.Paint().apply {
         color = android.graphics.Color.BLACK; textSize = 26f; isFakeBoldText = true }
     for (n in AssistantAccessibilityService.lastNodes) {
@@ -139,7 +139,7 @@ object TapMarker {
         val ring = android.view.View(ctx).apply {
             background = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(0x332E7D32); setStroke((3 * d).toInt(), 0xFF66BB6A.toInt())
+                setColor(0x336E9B7E); setStroke((3 * d).toInt(), 0xFF9DBEA8.toInt())
             }
         }
         val p = android.view.WindowManager.LayoutParams(size, size,
