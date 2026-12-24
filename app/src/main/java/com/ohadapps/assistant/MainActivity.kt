@@ -58,6 +58,18 @@ import com.ohadapps.assistant.ui.ChatSidebar
 import com.ohadapps.assistant.ui.ProjectDialog
 import com.ohadapps.assistant.voice.SpeechInput
 import com.ohadapps.assistant.voice.Tts
+import com.ohadapps.assistant.files.AttachmentKind
+import com.ohadapps.assistant.files.attachmentContextBlock
+import com.ohadapps.assistant.files.attachmentKind
+import com.ohadapps.assistant.files.displayNameOf
+import com.ohadapps.assistant.files.looksLikeSystemPath
+import com.ohadapps.assistant.files.openFileIntent
+import com.ohadapps.assistant.files.readUriBytes
+import com.ohadapps.assistant.files.readUriText
+import com.ohadapps.assistant.files.safeFileName
+import com.ohadapps.assistant.files.shareFileIntent
+import com.ohadapps.assistant.files.truncateForContext
+import com.ohadapps.assistant.files.writeProjectTextFile
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -270,6 +282,10 @@ fun App(ctx: Context) {
     var ttsOn by remember { mutableStateOf(FeatureFlags.tts(ctx)) }
     var autoModel by remember { mutableStateOf(FeatureFlags.autoModel(ctx)) }
     var codeMode by remember { mutableStateOf(FeatureFlags.codeMode(ctx)) }
+    var pendingAttachment by remember {
+        mutableStateOf<Triple<Uri, String, String>?>(null) } // uri, name, mime
+    var conversationFiles by remember {
+        mutableStateOf<List<com.ohadapps.assistant.data.FileRefEntity>>(emptyList()) }
     var listening by remember { mutableStateOf(false) }
     var voiceNote by remember { mutableStateOf("") }
 
@@ -278,6 +294,8 @@ fun App(ctx: Context) {
         projects = Store.projects(ctx)
         projectFiles = selectedProjectId?.takeIf { it > 0 }
             ?.let { Store.projectFiles(ctx, it) } ?: emptyList()
+        conversationFiles = if (activeConvId > 0)
+            Store.conversationFiles(ctx, activeConvId) else emptyList()
     }
     fun loadConversation(id: Long) {
         Store.setActiveConversation(ctx, id)
@@ -303,6 +321,24 @@ fun App(ctx: Context) {
             }
             Store.addFileRef(ctx, pid, null, uri.toString(), display,
                 ctx.contentResolver.getType(uri) ?: "")
+            refreshChats()
+        }
+    }
+    val chatFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val name = displayNameOf(ctx, uri)
+            val mime = ctx.contentResolver.getType(uri) ?: ""
+            pendingAttachment = Triple(uri, name, mime)
+            // Pin to the active conversation (+ its project) right away, so
+            // list_project_files / read_file can reach it by name later.
+            val convId = Store.ensureActiveConversation(ctx)
+            val pid = conversations.firstOrNull { it.id == convId }?.projectId
+            Store.addFileRef(ctx, pid, convId, uri.toString(), name, mime)
             refreshChats()
         }
     }
@@ -764,6 +800,30 @@ fun App(ctx: Context) {
                                     else MaterialTheme.colorScheme.secondary)
                             Text(m.text, color = if (isUser) MaterialTheme.colorScheme.onPrimary
                                 else MaterialTheme.colorScheme.onSurface)
+                            // Attached/created file card with open/share.
+                            val fileName = Regex("📎 (?:קובץ מצורף|תמונה מצורפת|נוצר קובץ): ([^\\n(]+)")
+                                .find(m.text)?.groupValues?.get(1)?.trim()
+                            val fileRef = fileName?.let { n ->
+                                (conversationFiles + projectFiles)
+                                    .firstOrNull { it.displayName == n } }
+                            if (fileRef != null) {
+                                Row(Modifier.padding(top = 6.dp)) {
+                                    OutlinedButton(shape = RoundedCornerShape(50),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                        onClick = {
+                                            val i = openFileIntent(ctx, fileRef.uri, fileRef.mimeType)
+                                            if (i != null) runCatching { ctx.startActivity(i) }
+                                        }) { Text("פתח") }
+                                    Spacer(Modifier.width(8.dp))
+                                    OutlinedButton(shape = RoundedCornerShape(50),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                        onClick = {
+                                            val i = shareFileIntent(ctx, fileRef.uri,
+                                                fileRef.mimeType, fileRef.displayName)
+                                            if (i != null) runCatching { ctx.startActivity(i) }
+                                        }) { Text("שתף") }
+                                }
+                            }
                         }
                     }
                 }
@@ -785,7 +845,27 @@ fun App(ctx: Context) {
             if (voiceNote.isNotBlank())
                 Text(voiceNote, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.secondary)
+            pendingAttachment?.let { (_, name, mime) ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50))
+                        .padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Text("📎 $name" + when (attachmentKind(mime, name)) {
+                        AttachmentKind.PDF -> " · PDF (בלי חילוץ טקסט)"
+                        AttachmentKind.IMAGE -> " · תמונה (תנותח במודל הראייה)"
+                        AttachmentKind.TEXT -> " · טקסט"
+                        AttachmentKind.OTHER -> " · יצורף בלבד"
+                    }, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                        onClick = { pendingAttachment = null }) { Text("הסר ✕") }
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(shape = RoundedCornerShape(50), enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                    onClick = { chatFilePicker.launch(arrayOf("*/*")) }) { Text("📎") }
+                Spacer(Modifier.width(8.dp))
                 OutlinedTextField(input, { input = it }, label = { Text("הודעה") },
                     shape = RoundedCornerShape(50), modifier = Modifier.weight(1f))
                 if (voiceIn) {
@@ -807,19 +887,39 @@ fun App(ctx: Context) {
                         onClick = { Tts.stop() }) { Text("🔇") }
                 }
                 Spacer(Modifier.width(8.dp))
-                Button(enabled = !busy && input.isNotBlank(),
+                Button(enabled = !busy && (input.isNotBlank() || pendingAttachment != null),
                     shape = RoundedCornerShape(50),
                     contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
                     onClick = {
-                    val text = input.trim(); input = ""; msgs.add(Msg("user", text))
-                    val started = AgentRunner.start(ctx, msgs.toList(),
-                        onStep = { step -> scope.launch { msgs.add(Msg("step", step)) } },
-                        onDone = { reply, cancelled -> scope.launch {
-                            msgs.add(if (cancelled) Msg("step", "הופסק על ידי המשתמש")
-                                     else Msg("assistant", reply))
-                        } })
-                    if (!started) msgs.add(Msg("step", "עסוק במשימה קודמת — עצור אותה קודם"))
-                    else refreshChats()
+                    val text = input.trim(); input = ""
+                    val attach = pendingAttachment; pendingAttachment = null
+                    fun launchAgent(fullText: String) {
+                        msgs.add(Msg("user", fullText))
+                        val started = AgentRunner.start(ctx, msgs.toList(),
+                            onStep = { step -> scope.launch { msgs.add(Msg("step", step)) } },
+                            onDone = { reply, cancelled -> scope.launch {
+                                msgs.add(if (cancelled) Msg("step", "הופסק על ידי המשתמש")
+                                         else Msg("assistant", reply))
+                                refreshChats()
+                            } })
+                        if (!started) msgs.add(Msg("step", "עסוק במשימה קודמת — עצור אותה קודם"))
+                        else refreshChats()
+                    }
+                    if (attach == null) launchAgent(text)
+                    else scope.launch(Dispatchers.IO) {
+                        val (uri, name, mime) = attach
+                        val kind = attachmentKind(mime, name)
+                        val content = when (kind) {
+                            AttachmentKind.TEXT -> readUriText(ctx, uri)
+                            AttachmentKind.IMAGE -> analyzeAttachedImage(
+                                ctx, baseUrl, apiKey.trim(), uri, mime,
+                                text.ifBlank { "תאר את התמונה בעברית בקצרה." })
+                            else -> null
+                        }
+                        val full = text.ifBlank { "מה יש בקובץ המצורף?" } +
+                            attachmentContextBlock(name, kind, content)
+                        withContext(Dispatchers.Main) { launchAgent(full) }
+                    }
                 }) { Text("שלח") }
             }
             } // chat column
@@ -1113,6 +1213,9 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"calendar_insert","description":"Open calendar new-event screen prefilled (Intent shortcut, needs approval). begin_millis optional epoch ms.","parameters":{"type":"object","properties":{"title":{"type":"string"},"begin_millis":{"type":"integer"},"description":{"type":"string"},"location":{"type":"string"}},"required":["title"]}}},
 {"type":"function","function":{"name":"play_search","description":"Open Play Store search directly for a query (Intent shortcut, needs approval)","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
 {"type":"function","function":{"name":"save_recipe","description":"Save a local recipe for an exact trigger phrase, steps by visible text only (launch/click_text/type_text/scroll/back/home/wait), never indices or pixels, never sensitive apps. Max 30.","parameters":{"type":"object","properties":{"name":{"type":"string"},"triggers":{"type":"array","items":{"type":"string"}},"package":{"type":"string"},"steps":{"type":"array","items":{"type":"object"}}},"required":["name","triggers","package","steps"]}}},
+{"type":"function","function":{"name":"list_project_files","description":"List files the user attached/pinned to this project or conversation, or files you created. These are the only files you may read.","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"read_file","description":"Read a text file by its exact display name from list_project_files (only user-attached/pinned files, needs user approval). PDF content cannot be extracted; images were analyzed on attach.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
+{"type":"function","function":{"name":"write_text_file","description":"Save text as a file in the project (app storage, needs user approval). Returns a file card the user can open/share.","parameters":{"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"]}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -1187,7 +1290,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
         Audit.add(ctx, "נחסם: הטאבלט נעול")
         return "הטאבלט נעול — פתח אותו קודם"
     }
-    val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url", "youtube_search", "calendar_insert", "play_search")
+    val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url", "youtube_search", "calendar_insert", "play_search", "read_file", "write_text_file")
     if (sensitive) {
         val desc = when (name) {
             "click_element" -> "לחיצה על " + (AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let { it.text.ifBlank { it.desc } }?.ifBlank { "אלמנט" } ?: "אלמנט")
@@ -1197,6 +1300,8 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             "youtube_search" -> "חיפוש ביוטיוב: ${args.optString("query")}"
             "calendar_insert" -> "אירוע חדש ביומן: ${args.optString("title")}"
             "play_search" -> "חיפוש בחנות: ${args.optString("query")}"
+            "read_file" -> "קריאת קובץ מצורף: ${args.optString("name")}"
+            "write_text_file" -> "שמירת קובץ לפרויקט: ${safeFileName(args.optString("name"))}"
             else -> "פתיחת קישור: ${args.optString("url")}"
         }
         val noAsk = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -1357,6 +1462,48 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             "mark_step" -> PlanState.mark(ctx, args.optInt("index", -1), args.optString("status", "done"), args.optString("evidence"))
             "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
                 "נשמר בזיכרון" else "לא נשמר (ריק או רגיש)"
+            "list_project_files" -> {
+                val refs = Store.allFileRefs(ctx)
+                if (refs.isEmpty()) "אין קבצים מצורפים או מוצמדים. בקש מהמשתמש לצרף קובץ עם 📎."
+                else "קבצים זמינים (${refs.size}):\n" + refs.joinToString("\n") {
+                    "📎 ${it.displayName}" + if (it.mimeType.isNotBlank()) " (${it.mimeType})" else "" }
+            }
+            "read_file" -> {
+                val want = args.optString("name").trim()
+                if (looksLikeSystemPath(want)) "חסום: קוראים רק קבצים שהמשתמש צירף, לפי שם."
+                else {
+                    val ref = Store.allFileRefs(ctx).firstOrNull {
+                        it.displayName.equals(want, true) }
+                    if (ref == null) "לא נמצא קובץ מצורף בשם: $want (נסה list_project_files)"
+                    else when (attachmentKind(ref.mimeType, ref.displayName)) {
+                        AttachmentKind.TEXT -> {
+                            val text = readUriText(ctx, Uri.parse(ref.uri))
+                            if (text == null) "קריאת הקובץ נכשלה: ${ref.displayName}"
+                            else "תוכן ${ref.displayName}:\n" + truncateForContext(text)
+                        }
+                        AttachmentKind.PDF ->
+                            "זה PDF — אין חילוץ טקסט מ־PDF באפליקציה, התוכן לא נקרא. הקובץ מוצמד בלבד: ${ref.displayName}"
+                        AttachmentKind.IMAGE ->
+                            "זו תמונה — היא מנותחת במודל הראייה כשהמשתמש מצרף אותה לצ׳אט: ${ref.displayName}"
+                        AttachmentKind.OTHER ->
+                            "סוג הקובץ לא נקרא כטקסט: ${ref.displayName}"
+                    }
+                }
+            }
+            "write_text_file" -> {
+                val content = args.optString("content")
+                if (content.isBlank()) "אין תוכן לשמור."
+                else {
+                    val file = writeProjectTextFile(ctx, args.optString("name"), content)
+                    val convId = Store.activeConversationId(ctx)
+                    val pid = Store.activeProjectId(ctx).takeIf { it > 0 }
+                    Store.addFileRef(ctx, pid, convId.takeIf { it > 0 },
+                        Uri.fromFile(file).toString(), file.name, "text/plain")
+                    Audit.add(ctx, "נשמר קובץ לפרויקט: ${file.name} (${content.length} תווים)")
+                    StatusBus.handler?.invoke("📎 נוצר קובץ: ${file.name}")
+                    "נשמר קובץ: ${file.name} (${content.length} תווים). המשתמש יכול לפתוח/לשתף אותו מהכרטיס בצ׳אט."
+                }
+            }
             "device_info" -> "מכשיר: ${Build.MANUFACTURER} ${Build.MODEL}, אנדרואיד ${Build.VERSION.RELEASE}, זמן: ${java.util.Date()}"
             else -> "כלי לא מוכר: $name"
         }
@@ -1432,6 +1579,9 @@ fun humanStatus(name: String, args: JSONObject): String = when (name) {
     "calendar_insert" -> "פותח אירוע ביומן…"
     "play_search" -> "מחפש בחנות…"
     "save_recipe" -> "שומר מתכון…"
+    "list_project_files" -> "בודק קבצים מצורפים…"
+    "read_file" -> "קורא קובץ…"
+    "write_text_file" -> "שומר קובץ…"
     else -> "עובד…"
 }
 fun humanDone(name: String, result: String): String = when {
@@ -1487,6 +1637,39 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
     }
     Audit.add(ctx, "קריאת מודל (ראייה): ${System.currentTimeMillis() - vt0}ms (נכשל, חוזר לעץ)")
     return null
+}
+// Attached image -> vision model (bytes -> base64) with the user's question.
+fun analyzeAttachedImage(ctx: Context, base: String, key: String, uri: Uri,
+                         mime: String, question: String): String? {
+    if (key.isBlank()) return null
+    val bytes = readUriBytes(ctx, uri) ?: return null
+    val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    val type = mime.ifBlank { "image/jpeg" }
+    val content = JSONArray()
+        .put(JSONObject().put("type", "text").put("text",
+            "ענה בעברית על שאלת המשתמש לגבי התמונה המצורפת. שאלה: $question"))
+        .put(JSONObject().put("type", "image_url").put("image_url",
+            JSONObject().put("url", "data:$type;base64,$b64")))
+    val visionModel = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        .getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+    val body = JSONObject().put("model", visionModel)
+        .put("stream", false).put("max_tokens", 700)
+        .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+    val t0 = System.currentTimeMillis()
+    val out = runCatching {
+        val req = Request.Builder().url(apiBase(base) + "/chat/completions")
+            .header("Authorization", "Bearer $key")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        Http.client.newCall(req).execute().use { r ->
+            val txt = r.body?.string() ?: ""
+            if (r.code in 200..299) JSONObject(txt).getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").optString("content").ifBlank { null } else null
+        }
+    }.getOrNull()
+    Audit.add(ctx, "קריאת מודל (תמונה מצורפת, $visionModel): ${System.currentTimeMillis() - t0}ms" +
+        if (out == null) " (נכשל)" else "")
+    return out
 }
 // Keep only the newest screen tree in history; older trees (and their vision
 // analysis) collapse to a short placeholder before every LLM call.

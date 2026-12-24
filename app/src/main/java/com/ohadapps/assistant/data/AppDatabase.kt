@@ -122,6 +122,8 @@ interface FileRefDao {
     fun forProject(projectId: Long): List<FileRefEntity>
     @Query("SELECT * FROM file_refs WHERE conversationId = :convId ORDER BY createdAt DESC")
     fun forConversation(convId: Long): List<FileRefEntity>
+    @Query("SELECT * FROM file_refs ORDER BY createdAt DESC")
+    fun all(): List<FileRefEntity>
 }
 
 @Dao

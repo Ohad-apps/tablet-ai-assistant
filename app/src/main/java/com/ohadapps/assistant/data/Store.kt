@@ -78,6 +78,21 @@ object Store {
     fun projectFiles(ctx: Context, projectId: Long): List<FileRefEntity> =
         runCatching { db(ctx).fileRefs().forProject(projectId) }.getOrDefault(emptyList())
 
+    fun conversationFiles(ctx: Context, conversationId: Long): List<FileRefEntity> =
+        runCatching { db(ctx).fileRefs().forConversation(conversationId) }
+            .getOrDefault(emptyList())
+
+    // Every file the user attached/pinned or the agent wrote — the ONLY set
+    // the file tools may touch (by display name, never by path).
+    fun allFileRefs(ctx: Context): List<FileRefEntity> =
+        runCatching { db(ctx).fileRefs().all() }.getOrDefault(emptyList())
+
+    fun activeProjectId(ctx: Context): Long =
+        prefs(ctx).getLong("active_project_id", 0L)
+
+    fun recentBenchmarks(ctx: Context, limit: Int = 100): List<ModelBenchmarkEntity> =
+        runCatching { db(ctx).benchmarks().recent(limit) }.getOrDefault(emptyList())
+
     fun createProject(ctx: Context, name: String, instructions: String): Long {
         val id = db(ctx).projects().insert(
             ProjectEntity(name = name.trim().ifBlank { "פרויקט" },
