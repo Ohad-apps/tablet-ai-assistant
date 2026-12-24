@@ -52,7 +52,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.ohadapps.assistant.data.ConversationEntity
 import com.ohadapps.assistant.data.ProjectEntity
 import com.ohadapps.assistant.data.Store
+import com.ohadapps.assistant.llm.ModelRole
+import com.ohadapps.assistant.llm.RateLimitGuard
 import com.ohadapps.assistant.llm.activeProjectPromptBlock
+import com.ohadapps.assistant.llm.backoffMs
+import com.ohadapps.assistant.llm.chooseModel
+import com.ohadapps.assistant.llm.parseRetryAfter
+import com.ohadapps.assistant.llm.resolveModel
+import com.ohadapps.assistant.llm.textRoleFor
 import com.ohadapps.assistant.safety.FeatureFlags
 import com.ohadapps.assistant.ui.ChatSidebar
 import com.ohadapps.assistant.ui.ProjectDialog
@@ -215,7 +222,8 @@ fun fetchModels(base: String, key: String): Pair<List<String>, String> = runCatc
     }
 }.getOrElse { emptyList<String>() to "שגיאת רשת: ${it.message}" }
 
-fun testModelSpeed(base: String, key: String, model: String, vision: Boolean): String {
+fun testModelSpeed(ctx: Context, base: String, key: String, model: String, vision: Boolean): String {
+    RateLimitGuard.acquire(ctx, "השוואת מהירות")
     val t0 = System.currentTimeMillis()
     val content: Any = if (vision) JSONArray()
         .put(JSONObject().put("type", "text").put("text", "What color is this pixel? One word."))
@@ -245,6 +253,9 @@ fun App(ctx: Context) {
     var baseUrl by remember { mutableStateOf(prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
     var visionModel by remember { mutableStateOf(prefs.getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
+    var longModel by remember { mutableStateOf(prefs.getString("long_model", "") ?: "") }
+    var codeModel by remember { mutableStateOf(prefs.getString("code_model", "") ?: "") }
+    var modelRpm by remember { mutableStateOf(prefs.getInt("model_rpm", RateLimitGuard.DEFAULT_RPM).toString()) }
     var input by remember { mutableStateOf("") }
     val busy = AgentRunner.busy
     val msgs = remember { mutableStateListOf<Msg>() }
@@ -435,7 +446,7 @@ fun App(ctx: Context) {
                     text = {
                         Column(Modifier.verticalScroll(rememberScrollState())) {
                             Row {
-                                listOf("text" to "מודל טקסט", "vision" to "מודל ראייה").forEach { (t, label) ->
+                                listOf("text" to "טקסט", "vision" to "ראייה", "long" to "הקשר ארוך", "code" to "קוד").forEach { (t, label) ->
                                     Box(Modifier.padding(end = 6.dp)
                                         .background(if (modelTarget == t) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(50))
                                         .clickable { modelTarget = t }
@@ -451,7 +462,7 @@ fun App(ctx: Context) {
                                 shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
                             if (modelsLoading) Text("טוען רשימת מודלים…")
                             if (modelError.isNotBlank()) Text(modelError)
-                            Text("לחיצה בוחרת ל${if (modelTarget == "text") "טקסט" else "ראייה"}. סמן עד 3 להשוואת מהירות.",
+                            Text("לחיצה בוחרת לתפקיד שנבחר למעלה. סמן עד 3 להשוואת מהירות (המדידות מזינות את הבחירה האוטומטית).",
                                 style = MaterialTheme.typography.bodySmall)
                             modelList.filter { it.contains(modelSearch, true) }.take(60).forEach { id ->
                                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -460,10 +471,16 @@ fun App(ctx: Context) {
                                         compareSel = if (on) (compareSel + id).take(3).toSet() else compareSel - id
                                     })
                                     Column(Modifier.weight(1f).clickable {
-                                        if (modelTarget == "text") { model = id
-                                            prefs.edit().putString("model", id).apply() }
-                                        else { visionModel = id
-                                            prefs.edit().putString("vision_model", id).apply() }
+                                        when (modelTarget) {
+                                            "vision" -> { visionModel = id
+                                                prefs.edit().putString("vision_model", id).apply() }
+                                            "long" -> { longModel = id
+                                                prefs.edit().putString("long_model", id).apply() }
+                                            "code" -> { codeModel = id
+                                                prefs.edit().putString("code_model", id).apply() }
+                                            else -> { model = id
+                                                prefs.edit().putString("model", id).apply() }
+                                        }
                                         modelDialog = false
                                     }) {
                                         Text(id, style = MaterialTheme.typography.bodyMedium)
@@ -474,11 +491,11 @@ fun App(ctx: Context) {
                             if (compareSel.isNotEmpty()) Button(shape = RoundedCornerShape(50), onClick = {
                                 val sel = compareSel.toList(); val vision = modelTarget == "vision"
                                 scope.launch(Dispatchers.IO) {
-                                    val res = sel.associateWith { testModelSpeed(baseUrl, apiKey.trim(), it, vision) }
+                                    val res = sel.associateWith { testModelSpeed(ctx, baseUrl, apiKey.trim(), it, vision) }
                                     res.forEach { (id, r) ->
                                         val ms = r.substringBefore("ms").trim().toLongOrNull() ?: 0L
                                         Store.recordBenchmark(ctx, id,
-                                            if (vision) "vision" else "text", ms, r.contains("✓"))
+                                            if (vision) "vision" else "text", ms, r.contains("✓")) // feeds Auto Router
                                     }
                                     withContext(Dispatchers.Main) { compareResults = compareResults + res }
                                 }
@@ -493,12 +510,19 @@ fun App(ctx: Context) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Base URL") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(model, { model = it }, label = { Text("מודל טקסט מהיר") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(visionModel, { visionModel = it }, label = { Text("מודל ראייה (רק עם צילום מסך)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(visionModel, { visionModel = it }, label = { Text("מודל ראייה (צילום מסך / תמונה מצורפת)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(longModel, { longModel = it }, label = { Text("מודל הקשר ארוך (ריק = כמו טקסט)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(codeModel, { codeModel = it }, label = { Text("מודל קוד (ריק = כמו טקסט)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(modelRpm, { modelRpm = it.filter { c -> c.isDigit() } }, label = { Text("מגבלת בקשות מודל לדקה (Rate Limit)") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             Button(shape = RoundedCornerShape(50), onClick = {
                 prefs.edit().putString("key", if (apiKey.isBlank()) "" else SecureKey.encrypt(apiKey.trim()))
                     .putString("base", baseUrl.trim()).putString("model", model.trim())
-                    .putString("vision_model", visionModel.trim()).apply()
+                    .putString("vision_model", visionModel.trim())
+                    .putString("long_model", longModel.trim())
+                    .putString("code_model", codeModel.trim())
+                    .putInt("model_rpm", modelRpm.toIntOrNull()?.coerceIn(1, 600)
+                        ?: RateLimitGuard.DEFAULT_RPM).apply()
                 tab = 0
             }) { Text("שמור") }
             Text("המפתח מוצפן ב־Android Keystore ולא נשמר כטקסט גלוי.")
@@ -580,7 +604,7 @@ fun App(ctx: Context) {
                             tgToken.ifBlank { null })
                         if (on) RemoteControlService.start(ctx) else RemoteControlService.stop(ctx)
                     }
-                    FlagRow("בחירת מודל אוטומטית", "מתג שמור — יחובר בשלב הבא", autoModel) {
+                    FlagRow("בחירת מודל אוטומטית", "כבוי = ידני לכל תפקיד, כשלון עוצר ומדווח. דלוק = בחירה לפי מדידות במכשיר, עם הודעה על כל בחירה/מעבר", autoModel) {
                         autoModel = it; FeatureFlags.set(ctx, FeatureFlags.AUTO_MODEL, it)
                     }
                     FlagRow("מצב קוד", "מתג שמור — יחובר בשלב הבא", codeMode) {
@@ -1170,6 +1194,7 @@ fun planFor(ctx: Context, base: String, key: String, model: String, goal: String
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
     val client = Http.client
     fun call(b: JSONObject): String? = runCatching {
+        RateLimitGuard.acquire(ctx, "תכנון")
         val rq = Request.Builder().url(apiBase(base) + "/chat/completions")
             .header("Authorization", "Bearer $key")
             .post(b.toString().toRequestBody("application/json".toMediaType())).build()
@@ -1531,7 +1556,8 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
 }
 
 
-// Fallback chain for transient 503s: highest first.
+// Auto-mode-only fallback candidates (never used silently, never in manual
+// mode): tried in order after benchmark-ranked models, each switch announced.
 val CHAIN = listOf(
     "Kimi" to "moonshotai/kimi-k3.1-pro",
     "GLM" to "z-ai/glm-5.3-flash",
@@ -1604,22 +1630,25 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
             "Screenshot of an Android tablet with Set-of-Mark numbered green boxes, PLUS the accessibility tree below. The numbers in the image and the [index] entries in the tree are the SAME elements from one snapshot - cross-reference them: for each relevant element give number + tree label + what the pixels actually show (Hebrew if visible). Explicitly flag any MISMATCH where the tree label does not match what is drawn at that number, and any important visible item that has NO box (give normalized 0..1000 coordinates for click_at). The agent clicks by number (click_element index) when image and tree agree. Accessibility tree:\n" + tree.take(3000)))
         .put(JSONObject().put("type", "image_url").put("image_url",
             JSONObject().put("url", "data:image/jpeg;base64,$b64")))
-    val visionModel = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        .getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+    val visionModel = resolveModel(ctx, ModelRole.VISION).model
     val body = JSONObject().put("model", visionModel)
         .put("stream", false).put("max_tokens", 700)
         .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
     val client = Http.client
     val vt0 = System.currentTimeMillis()
-    val req = Request.Builder().url(apiBase(base) + "/chat/completions")
-        .header("Authorization", "Bearer $key")
-        .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-    // 503 "content safety screening temporarily unavailable" = NVIDIA screening
-    // outage (transient): retry with backoff. 422 = rejected: do not retry same image.
+    // 503/429/5xx = transient: retry once with backoff (Retry-After honored).
+    // 422 = rejected: do not retry same image. No silent model switch here:
+    // vision failure falls back to the tree and is audited.
     for (attempt in 0..1) {
+        RateLimitGuard.acquire(ctx, "ראייה")
+        val req = Request.Builder().url(apiBase(base) + "/chat/completions")
+            .header("Authorization", "Bearer $key")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        var retryAfter: Long? = null
         val out = runCatching {
             client.newCall(req).execute().use { r ->
+                retryAfter = parseRetryAfter(r.header("Retry-After"))
                 val txt = r.body?.string() ?: ""
                 when {
                     r.code in 200..299 -> JSONObject(txt).getJSONArray("choices").getJSONObject(0)
@@ -1630,10 +1659,16 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
             }
         }.getOrNull() ?: (null to true)
         if (out.first != null || !out.second) {
-            Audit.add(ctx, "קריאת מודל (ראייה): ${System.currentTimeMillis() - vt0}ms")
+            val ms = System.currentTimeMillis() - vt0
+            Audit.add(ctx, "קריאת מודל (ראייה, $visionModel): ${ms}ms")
+            Store.recordBenchmark(ctx, visionModel, "vision", ms, out.first != null)
             return out.first
         }
-        if (attempt < 1) Thread.sleep(1500L)
+        if (attempt < 1) {
+            val wait = backoffMs(attempt, retryAfter)
+            Audit.add(ctx, "ראייה: המתנת backoff ${wait}ms לפני ניסיון נוסף")
+            Thread.sleep(wait)
+        }
     }
     Audit.add(ctx, "קריאת מודל (ראייה): ${System.currentTimeMillis() - vt0}ms (נכשל, חוזר לעץ)")
     return null
@@ -1650,12 +1685,12 @@ fun analyzeAttachedImage(ctx: Context, base: String, key: String, uri: Uri,
             "ענה בעברית על שאלת המשתמש לגבי התמונה המצורפת. שאלה: $question"))
         .put(JSONObject().put("type", "image_url").put("image_url",
             JSONObject().put("url", "data:$type;base64,$b64")))
-    val visionModel = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        .getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+    val visionModel = resolveModel(ctx, ModelRole.VISION).model
     val body = JSONObject().put("model", visionModel)
         .put("stream", false).put("max_tokens", 700)
         .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+    RateLimitGuard.acquire(ctx, "תמונה מצורפת")
     val t0 = System.currentTimeMillis()
     val out = runCatching {
         val req = Request.Builder().url(apiBase(base) + "/chat/completions")
@@ -1667,8 +1702,10 @@ fun analyzeAttachedImage(ctx: Context, base: String, key: String, uri: Uri,
                 .getJSONObject("message").optString("content").ifBlank { null } else null
         }
     }.getOrNull()
-    Audit.add(ctx, "קריאת מודל (תמונה מצורפת, $visionModel): ${System.currentTimeMillis() - t0}ms" +
+    val imgMs = System.currentTimeMillis() - t0
+    Audit.add(ctx, "קריאת מודל (תמונה מצורפת, $visionModel): ${imgMs}ms" +
         if (out == null) " (נכשל)" else "")
+    Store.recordBenchmark(ctx, visionModel, "vision", imgMs, out != null)
     return out
 }
 // Keep only the newest screen tree in history; older trees (and their vision
@@ -1692,6 +1729,13 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val goal = history.lastOrNull { it.role == "user" }?.text ?: ""
     StatusBus.handler = onStep
+    // Model role + transparent routing (manual default; auto announces).
+    val role = textRoleFor(FeatureFlags.codeMode(ctx),
+        history.sumOf { it.text.length })
+    val initialChoice = resolveModel(ctx, role, onStep = onStep)
+    var activeModel = initialChoice.model
+    val autoMode = initialChoice.auto
+    val triedModels = mutableSetOf(activeModel)
     var recipeNote = ""
     Recipes.exactMatch(ctx, goal)?.let { recipe ->
         val done = runRecipe(ctx, recipe, onStep)
@@ -1701,7 +1745,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     }
     if (looksLikeDeviceTask(goal) && !isSimpleOneStep(goal)) {
         onStep("מתכנן שלבים…")
-        val steps = planFor(ctx, base, key, model, goal)
+        val steps = planFor(ctx, base, key, activeModel, goal)
         PlanState.start(goal, steps)
         Audit.add(ctx, "תוכנית: " + steps.joinToString(" ← ") { it.title })
         onStep("תוכנית:\n" + PlanState.render())
@@ -1731,8 +1775,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
-    var useReasoning = model !in noReasoningModels
-    var activeModel = model
+    var useReasoning = activeModel !in noReasoningModels
     var retries = 0
     var finalChecks = 0
     repeat(28) {
@@ -1743,12 +1786,21 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         val req = Request.Builder().url(apiBase(base) + "/chat/completions")
             .header("Authorization", "Bearer $key")
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-        val respText: String; val code: Int
+        RateLimitGuard.acquire(ctx, "סוכן")
+        val respText: String; val code: Int; var retryAfter: Long? = null
         val mt0 = System.currentTimeMillis()
         try {
-            client.newCall(req).execute().use { r -> code = r.code; respText = r.body?.string() ?: "" }
-        } catch (e: Exception) { return "שגיאת רשת: ${e.message}" }
-        Audit.add(ctx, "קריאת מודל ($activeModel): ${System.currentTimeMillis() - mt0}ms HTTP $code")
+            client.newCall(req).execute().use { r ->
+                code = r.code; respText = r.body?.string() ?: ""
+                retryAfter = parseRetryAfter(r.header("Retry-After"))
+            }
+        } catch (e: Exception) {
+            Audit.add(ctx, "קריאת מודל נכשלה ($activeModel): ${sanitizeForLog(e.message ?: "", "")}")
+            return "שגיאת רשת מול $activeModel: ${sanitizeForLog(e.message ?: "", "")}"
+        }
+        val modelMs = System.currentTimeMillis() - mt0
+        Audit.add(ctx, "קריאת מודל ($activeModel): ${modelMs}ms HTTP $code")
+        Store.recordBenchmark(ctx, activeModel, role.benchmarkKind, modelMs, code in 200..299)
         if (code !in 200..299) {
             if (useReasoning && (code == 400 || respText.contains("reasoning", true))) {
                 useReasoning = false; noReasoningModels.add(activeModel)
@@ -1756,23 +1808,35 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                 return@repeat }
             if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
             if (code == 503 || code == 429 || code >= 500) {
-                // Transient provider outage (e.g. NVIDIA safety screening down):
-                // retry with backoff, then fall back to next chain model.
+                // Transient provider outage: bounded retries on the SAME model
+                // with backoff + jitter (Retry-After honored on 429).
                 if (retries < 2) {
                     retries++
-                    onStep("השרת עמוס כרגע, מנסה שוב…")
-                    kotlinx.coroutines.delay(2000L * retries * retries)
+                    val wait = backoffMs(retries, retryAfter)
+                    onStep("המודל $activeModel החזיר $code, מנסה שוב בעוד ${wait / 1000} שניות…")
+                    Audit.add(ctx, "backoff ${wait}ms אחרי HTTP $code ($activeModel, ניסיון $retries)")
+                    kotlinx.coroutines.delay(wait)
                     return@repeat
                 }
-                val idx = CHAIN.indexOfFirst { it.second == activeModel }
-                val next = CHAIN.getOrNull(idx + 1)?.second
+                if (!autoMode) {
+                    // Manual mode: failure stops and reports. No silent switch.
+                    Audit.add(ctx, "כשלון מודל ידני $activeModel HTTP $code — עוצר בלי מעבר")
+                    return "המודל $activeModel נכשל (שגיאה $code) אחרי ניסיונות חוזרים. במצב ידני אני לא עובר מודל בשקט — נסה שוב, החלף מודל בהגדרות, או הפעל בחירת מודל אוטומטית."
+                }
+                // Auto mode only: next benchmark-ranked model, else chain
+                // candidate — always announced with what failed and to where.
+                val ranked = chooseModel(true, role, activeModel,
+                    Store.recentBenchmarks(ctx), exclude = triedModels)
+                val next = ranked.model.takeIf { it !in triedModels }
+                    ?: CHAIN.map { it.second }.firstOrNull { it !in triedModels }
                 if (next != null) {
-                    activeModel = next; retries = 0
-                    onStep("המודל לא עונה, עובר למודל הבא…")
-                    Audit.add(ctx, "מעבר מודל בגלל $code: $next")
+                    onStep("⚠️ המודל $activeModel נכשל (HTTP $code). עובר ל־$next (מצב אוטומטי).")
+                    Audit.add(ctx, "מעבר מודל אוטומטי: $activeModel נכשל HTTP $code ← $next")
+                    activeModel = next; triedModels.add(next); retries = 0
+                    useReasoning = activeModel !in noReasoningModels
                     return@repeat
                 }
-                return "השרת של המודל לא זמין כרגע (שגיאה $code). זה לא המכשיר שלך. נסה שוב בעוד דקה, או החלף מודל בהגדרות."
+                return "כל המודלים שנוסו נכשלו (אחרון: $activeModel, שגיאה $code). נסה שוב בעוד דקה."
             }
             if (code == 422) return "הבקשה נדחתה על ידי מסנן הבטיחות של הספק. נסה לנסח אחרת או להחליף מודל בהגדרות."
             if (code == 401 || code == 403) return "המפתח נדחה (שגיאה $code). בדוק את מפתח ה-API בהגדרות."
