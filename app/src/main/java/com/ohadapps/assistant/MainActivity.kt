@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -133,6 +134,18 @@ object Http {
 }
 fun fmtSec(ms: Long) = String.format(java.util.Locale.US, "%.1f", ms / 1000.0)
 
+// Normalize provider base so /v1 never doubles: ".../v1" stays, ".../v1/v1"
+// collapses, bare host gains one /v1, trailing /chat/completions or /models strip.
+fun apiBase(base: String): String {
+    var b = base.trim().trimEnd('/')
+    b = b.removeSuffix("/chat/completions").removeSuffix("/models").trimEnd('/')
+    while (b.endsWith("/v1/v1")) b = b.removeSuffix("/v1")
+    if (!b.endsWith("/v1")) b += "/v1"
+    return b
+}
+object StatusBus { @Volatile var handler: ((String) -> Unit)? = null }
+val noReasoningModels = mutableSetOf<String>()
+
 // Vision mode: "tree" (fast, no screenshots) / "smart" (event-based fallback) /
 // "always" (screenshot after task start and after actions). Migrates old toggle.
 fun visionMode(ctx: Context): String {
@@ -147,6 +160,44 @@ fun treeIsSparse() = AssistantAccessibilityService.lastNodes
 val BLOCKED = listOf("bank", "paypal", "bit", "paybox", "leumi", "hapoalim", "discount", "mizrahi", "wallet")
 
 data class Msg(val role: String, val text: String)
+
+// On-demand provider model list + speed compare. Key goes only in the
+// Authorization header, never logged.
+fun fetchModels(base: String, key: String): Pair<List<String>, String> = runCatching {
+    val req = Request.Builder().url(apiBase(base) + "/models")
+        .header("Authorization", "Bearer $key").get().build()
+    Http.client.newCall(req).execute().use { r ->
+        val txt = r.body?.string() ?: ""
+        if (r.code !in 200..299) emptyList<String>() to "שגיאה ${r.code} מהספק"
+        else {
+            val data = JSONObject(txt).optJSONArray("data") ?: JSONArray()
+            (0 until data.length()).mapNotNull { data.optJSONObject(it)?.optString("id") }
+                .filter { it.isNotBlank() }.sorted() to ""
+        }
+    }
+}.getOrElse { emptyList<String>() to "שגיאת רשת: ${it.message}" }
+
+fun testModelSpeed(base: String, key: String, model: String, vision: Boolean): String {
+    val t0 = System.currentTimeMillis()
+    val content: Any = if (vision) JSONArray()
+        .put(JSONObject().put("type", "text").put("text", "What color is this pixel? One word."))
+        .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url",
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==")))
+        else "Reply with the word ok."
+    val body = JSONObject().put("model", model).put("stream", false).put("max_tokens", 16)
+        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+    if (!vision) body.put("tools", JSONArray(TOOLS_JSON)).put("tool_choice", "auto")
+    return runCatching {
+        val req = Request.Builder().url(apiBase(base) + "/chat/completions")
+            .header("Authorization", "Bearer $key")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        Http.client.newCall(req).execute().use { r ->
+            r.body?.string()
+            "${System.currentTimeMillis() - t0}ms · HTTP ${r.code}" +
+                if (r.code in 200..299) " ✓" else " ✗"
+        }
+    }.getOrElse { "${System.currentTimeMillis() - t0}ms · שגיאת רשת ✗" }
+}
 
 @Composable
 fun App(ctx: Context) {
@@ -164,6 +215,14 @@ fun App(ctx: Context) {
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
     var visionModeSel by remember { mutableStateOf(visionMode(ctx)) }
+    var modelDialog by remember { mutableStateOf(false) }
+    var modelList by remember { mutableStateOf<List<String>>(emptyList()) }
+    var modelError by remember { mutableStateOf("") }
+    var modelSearch by remember { mutableStateOf("") }
+    var modelTarget by remember { mutableStateOf("text") }
+    var compareSel by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var compareResults by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var modelsLoading by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
@@ -216,8 +275,74 @@ fun App(ctx: Context) {
             Text("מודל נוכחי: $model", style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(shape = RoundedCornerShape(50),
-                onClick = { manualOpen = !manualOpen }) { Text("הכנס ידנית") }
+            Row {
+                OutlinedButton(shape = RoundedCornerShape(50),
+                    onClick = { manualOpen = !manualOpen }) { Text("הכנס ידנית") }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                    modelDialog = true; modelsLoading = true; modelError = ""
+                    scope.launch(Dispatchers.IO) {
+                        val (list, err) = fetchModels(baseUrl, apiKey.trim())
+                        withContext(Dispatchers.Main) {
+                            modelList = list; modelError = err; modelsLoading = false
+                        }
+                    }
+                }) { Text("בחר מודל מהספק") }
+            }
+            if (modelDialog) {
+                AlertDialog(onDismissRequest = { modelDialog = false },
+                    title = { Text("מודלים מהספק") },
+                    text = {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            Row {
+                                listOf("text" to "מודל טקסט", "vision" to "מודל ראייה").forEach { (t, label) ->
+                                    Box(Modifier.padding(end = 6.dp)
+                                        .background(if (modelTarget == t) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(50))
+                                        .clickable { modelTarget = t }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)) {
+                                        Text(label, color = if (modelTarget == t) MaterialTheme.colorScheme.onPrimary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(modelSearch, { modelSearch = it },
+                                label = { Text("חיפוש מודל") }, singleLine = true,
+                                shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+                            if (modelsLoading) Text("טוען רשימת מודלים…")
+                            if (modelError.isNotBlank()) Text(modelError)
+                            Text("לחיצה בוחרת ל${if (modelTarget == "text") "טקסט" else "ראייה"}. סמן עד 3 להשוואת מהירות.",
+                                style = MaterialTheme.typography.bodySmall)
+                            modelList.filter { it.contains(modelSearch, true) }.take(60).forEach { id ->
+                                Row(verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                                    Checkbox(checked = id in compareSel, onCheckedChange = { on ->
+                                        compareSel = if (on) (compareSel + id).take(3).toSet() else compareSel - id
+                                    })
+                                    Column(Modifier.weight(1f).clickable {
+                                        if (modelTarget == "text") { model = id
+                                            prefs.edit().putString("model", id).apply() }
+                                        else { visionModel = id
+                                            prefs.edit().putString("vision_model", id).apply() }
+                                        modelDialog = false
+                                    }) {
+                                        Text(id, style = MaterialTheme.typography.bodyMedium)
+                                        compareResults[id]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                    }
+                                }
+                            }
+                            if (compareSel.isNotEmpty()) Button(shape = RoundedCornerShape(50), onClick = {
+                                val sel = compareSel.toList(); val vision = modelTarget == "vision"
+                                scope.launch(Dispatchers.IO) {
+                                    val res = sel.associateWith { testModelSpeed(baseUrl, apiKey.trim(), it, vision) }
+                                    withContext(Dispatchers.Main) { compareResults = compareResults + res }
+                                }
+                            }) { Text("השווה מהירות (${compareSel.size})") }
+                            Spacer(Modifier.height(24.dp))
+                        }
+                    },
+                    confirmButton = { OutlinedButton(onClick = { modelDialog = false }) { Text("סגור") } })
+            }
             Spacer(Modifier.height(8.dp))
             if (manualOpen) {
             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("מפתח API") }, singleLine = true, shape = RoundedCornerShape(24.dp), visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
@@ -271,6 +396,27 @@ fun App(ctx: Context) {
                 }
             }
             Spacer(Modifier.height(16.dp))
+            var recipeEntries by remember { mutableStateOf(Recipes.load(ctx)) }
+            Text("מתכונים מקומיים", style = MaterialTheme.typography.titleMedium)
+            Text("ביטוי מדויק מריץ צעדים מקומית בלי קריאות מודל בין צעדים. עד 30, בלי אפליקציות רגישות.",
+                style = MaterialTheme.typography.bodySmall)
+            if (recipeEntries.isEmpty()) Text("אין מתכונים.")
+            else recipeEntries.forEach { r ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(18.dp))
+                        .padding(horizontal = 14.dp, vertical = 7.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(r.name)
+                        Text(r.triggers.joinToString(" · ") + " — ${r.steps.size} צעדים",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                        Recipes.delete(ctx, r.name); recipeEntries = Recipes.load(ctx)
+                    }) { Text("מחק") }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
             var memoryEntries by remember { mutableStateOf(AgentMemory.load(ctx)) }
             Text("זיכרון הסוכן", style = MaterialTheme.typography.titleMedium)
             Text("מה שהסוכן למד במכשיר: שמות אפליקציות, תהליכים שהצליחו והעדפות. בלי מידע רגיש.",
@@ -301,6 +447,7 @@ fun App(ctx: Context) {
                 }, Modifier.padding(end = 8.dp)) { Text("הפעל אי צף") }
                 OutlinedButton(onClick = { ctx.stopService(Intent(ctx, OverlayService::class.java)) }) { Text("כבה אי צף") }
             }
+            Spacer(Modifier.height(64.dp))
             }
         } else {
             if (apiKey.isBlank()) {
@@ -408,6 +555,94 @@ object AgentMemory {
 }
 
 
+// ---- Local recipes: exact trigger match runs steps locally, no LLM between
+// steps. Steps address controls by text/contentDescription, never stored
+// indices or pixels. Blocked/sensitive targets are refused. Max 30.
+data class Recipe(val name: String, val triggers: List<String>, val pkg: String,
+                  val steps: List<JSONObject>)
+object Recipes {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("recipes", Context.MODE_PRIVATE)
+    fun load(ctx: Context): List<Recipe> {
+        val pr = prefs(ctx)
+        if (!pr.getBoolean("seeded", false)) {
+            saveAll(ctx, defaults()); pr.edit().putBoolean("seeded", true).apply()
+        }
+        val arr = runCatching { JSONArray(pr.getString("list", "[]")) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val tr = o.optJSONArray("triggers") ?: JSONArray()
+            val st = o.optJSONArray("steps") ?: JSONArray()
+            Recipe(o.optString("name"), (0 until tr.length()).map { tr.optString(it) },
+                o.optString("package"), (0 until st.length()).mapNotNull { st.optJSONObject(it) })
+        }
+    }
+    fun defaults() = listOf(
+        Recipe("פתח פתקים", listOf("פתח פתקים", "open notes"), "com.samsung.android.app.notes",
+            listOf(JSONObject().put("action", "launch"))),
+        Recipe("פתח יוטיוב", listOf("פתח יוטיוב", "open youtube"), "com.google.android.youtube",
+            listOf(JSONObject().put("action", "launch"))),
+        Recipe("פתח גלריה", listOf("פתח גלריה", "open gallery"), "com.sec.android.gallery3d",
+            listOf(JSONObject().put("action", "launch"))))
+    fun saveAll(ctx: Context, list: List<Recipe>) {
+        val arr = JSONArray()
+        list.take(30).forEach { r -> arr.put(JSONObject().put("name", r.name)
+            .put("triggers", JSONArray(r.triggers)).put("package", r.pkg)
+            .put("steps", JSONArray(r.steps))) }
+        prefs(ctx).edit().putString("list", arr.toString()).apply()
+    }
+    fun delete(ctx: Context, name: String) = saveAll(ctx, load(ctx).filter { it.name != name })
+    fun add(ctx: Context, r: Recipe): Boolean {
+        if (!isSafeRecipe(r)) return false
+        val cur = load(ctx).filter { it.name != r.name }
+        if (cur.size >= 30) return false
+        saveAll(ctx, cur + r); return true
+    }
+    fun exactMatch(ctx: Context, goal: String): Recipe? =
+        load(ctx).firstOrNull { r -> r.triggers.any { normalizeTrigger(it) == normalizeTrigger(goal) } }
+}
+fun normalizeTrigger(t: String) = t.trim().lowercase().trim('.', '!', '?')
+fun isSafeRecipe(r: Recipe): Boolean {
+    if (BLOCKED.any { it in r.pkg.lowercase() }) return false
+    if (r.steps.isEmpty() || r.steps.size > 8) return false
+    return r.steps.all { st ->
+        st.optString("action") in listOf("launch", "click_text", "type_text", "scroll", "back", "home", "wait") &&
+        BLOCKED.none { it in st.toString().lowercase() }
+    }
+}
+suspend fun runRecipe(ctx: Context, r: Recipe, onStep: (String) -> Unit): String? {
+    if (!isSafeRecipe(r)) return null
+    onStep("מריץ מתכון מקומי: ${r.name}…")
+    for ((i, st) in r.steps.withIndex()) {
+        kotlinx.coroutines.currentCoroutineContext().let {
+            if (!it.isActive) return null }
+        val res = when (st.optString("action")) {
+            "launch" -> executeTool(ctx, "launch_app", JSONObject().put("name", r.pkg))
+            "click_text" -> {
+                val svc = AssistantAccessibilityService.instance ?: return null
+                svc.readScreen()
+                val want = st.optString("text")
+                val node = AssistantAccessibilityService.lastNodes.firstOrNull {
+                    it.text.equals(want, true) || it.desc.equals(want, true) }
+                    ?: AssistantAccessibilityService.lastNodes.firstOrNull {
+                        it.text.contains(want, true) || it.desc.contains(want, true) }
+                    ?: return null
+                executeTool(ctx, "click_element", JSONObject().put("index", node.index))
+            }
+            "type_text" -> executeTool(ctx, "type_text", JSONObject().put("text", st.optString("text")))
+            "scroll" -> executeTool(ctx, "scroll", JSONObject().put("direction", st.optString("direction", "down")))
+            "back" -> executeTool(ctx, "press_back", JSONObject())
+            "home" -> executeTool(ctx, "press_home", JSONObject())
+            "wait" -> { kotlinx.coroutines.delay(st.optLong("ms", 500).coerceIn(0, 1500)); "המתנה" }
+            else -> return null
+        }
+        Audit.add(ctx, "מתכון ${r.name} שלב ${i + 1}: ${res.take(120)}")
+        if (res.startsWith("המשתמש דחה") || res.startsWith("חסום") || res.contains("נכשל") ||
+            res.startsWith("לא נמצאה")) return null
+    }
+    Audit.add(ctx, "מתכון ${r.name} הושלם מקומית, חסך ~${r.steps.size} קריאות מודל")
+    return "בוצע מקומית לפי מתכון: ${r.name} ✓"
+}
+
 // ---- Plan decomposition (plan-and-execute + per-step verification) ----
 // Pattern from major agents: planner breaks the request into a visible
 // checklist where each step carries observable evidence; executor works in
@@ -509,7 +744,7 @@ fun planFor(ctx: Context, base: String, key: String, model: String, goal: String
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
     val client = Http.client
     fun call(b: JSONObject): String? = runCatching {
-        val rq = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+        val rq = Request.Builder().url(apiBase(base) + "/chat/completions")
             .header("Authorization", "Bearer $key")
             .post(b.toString().toRequestBody("application/json".toMediaType())).build()
         client.newCall(rq).execute().use { r ->
@@ -520,7 +755,7 @@ fun planFor(ctx: Context, base: String, key: String, model: String, goal: String
     }.getOrNull()
     val t0 = System.currentTimeMillis()
     val content = call(body) ?: call(JSONObject(body.toString()).apply { remove("reasoning_effort") })
-    Audit.add(ctx, "קריאת מודל (תכנון): ${fmtSec(System.currentTimeMillis() - t0)} שניות")
+    Audit.add(ctx, "קריאת מודל (תכנון): ${System.currentTimeMillis() - t0}ms")
     if (content == null) return fallback
     val jsonText = content.substringAfter("{", "").let { if (it.isBlank()) "" else "{$it" }
         .substringBeforeLast("}", "").let { if (it.isBlank()) "" else "$it}" }
@@ -547,6 +782,11 @@ val TOOLS_JSON = """
 {"type":"function","function":{"name":"press_home","description":"Press Android home. Returns the fresh screen tree.","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"remember","description":"Save a small non-sensitive fact to on-device memory: user preference, app name/location learned, or a flow that worked. Never save passwords, keys, codes, banking or personal IDs.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}},
 {"type":"function","function":{"name":"mark_step","description":"Mark a plan step done ONLY after seeing its verify evidence in the latest attached tree (or a fresh read_screen), or failed after a real attempt. The app checks quoted verify text against the real screen and rejects false completion.","parameters":{"type":"object","properties":{"index":{"type":"integer"},"status":{"type":"string","enum":["done","failed"]},"evidence":{"type":"string"}},"required":["index","status"]}}},
+{"type":"function","function":{"name":"batch_actions","description":"Run 2-5 safe actions in one call to save round-trips, e.g. click then type then click save. Each sub-action still passes the safety gate and bank blocklist; stops at first failure and returns the fresh tree. actions: [{name, index?, x?, y?, label?, text?, direction?, wait_ms?}] with name in click_element/click_at/type_text/scroll/press_back/press_home/launch_app. Prefer this when the next steps are already known from the tree.","parameters":{"type":"object","properties":{"actions":{"type":"array","items":{"type":"object"}}},"required":["actions"]}}},
+{"type":"function","function":{"name":"youtube_search","description":"Open YouTube search results directly for a query (Intent shortcut, needs approval)","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
+{"type":"function","function":{"name":"calendar_insert","description":"Open calendar new-event screen prefilled (Intent shortcut, needs approval). begin_millis optional epoch ms.","parameters":{"type":"object","properties":{"title":{"type":"string"},"begin_millis":{"type":"integer"},"description":{"type":"string"},"location":{"type":"string"}},"required":["title"]}}},
+{"type":"function","function":{"name":"play_search","description":"Open Play Store search directly for a query (Intent shortcut, needs approval)","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
+{"type":"function","function":{"name":"save_recipe","description":"Save a local recipe for an exact trigger phrase, steps by visible text only (launch/click_text/type_text/scroll/back/home/wait), never indices or pixels, never sensitive apps. Max 30.","parameters":{"type":"object","properties":{"name":{"type":"string"},"triggers":{"type":"array","items":{"type":"string"}},"package":{"type":"string"},"steps":{"type":"array","items":{"type":"object"}}},"required":["name","triggers","package","steps"]}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -607,14 +847,24 @@ fun appMatches(label: String, pkg: String, q: String): Boolean {
     return terms.any { label.contains(it, true) || pkg.contains(it.replace(" ", ""), true) || pkg.contains(it, true) }
 }
 
+val BATCH_ALLOWED = listOf("click_element", "click_at", "type_text", "scroll",
+    "press_back", "press_home", "launch_app")
+fun validateBatch(names: List<String>): String? = when {
+    names.size !in 2..5 -> "batch_actions צריך 2-5 פעולות"
+    names.any { it !in BATCH_ALLOWED } -> "פעולה לא מותרת ב-batch: ${names.first { it !in BATCH_ALLOWED }}"
+    else -> null
+}
 suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
-    val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url")
+    val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url", "youtube_search", "calendar_insert", "play_search")
     if (sensitive) {
         val desc = when (name) {
             "click_element" -> "לחיצה על " + (AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let { it.text.ifBlank { it.desc } }?.ifBlank { "אלמנט" } ?: "אלמנט")
             "click_at" -> "לחיצה על ${args.optString("label").ifBlank { "נקודה במסך" }}"
             "type_text" -> "הקלדה: ${args.optString("text")}"
             "launch_app" -> "פתיחת אפליקציה: ${args.optString("name")}"
+            "youtube_search" -> "חיפוש ביוטיוב: ${args.optString("query")}"
+            "calendar_insert" -> "אירוע חדש ביומן: ${args.optString("title")}"
+            "play_search" -> "חיפוש בחנות: ${args.optString("query")}"
             else -> "פתיחת קישור: ${args.optString("url")}"
         }
         val noAsk = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -713,6 +963,65 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                         else tree + "\n[SCREENSHOT_ATTACHED]"
                     }
                 } }
+            "batch_actions" -> {
+                val arr = args.optJSONArray("actions") ?: JSONArray()
+                val subs = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                val err = validateBatch(subs.map { it.optString("name") })
+                if (err != null) err else {
+                    val out = mutableListOf<String>(); var lastTree = ""; var failed = false
+                    for ((i, sub) in subs.withIndex()) {
+                        if (!kotlinx.coroutines.currentCoroutineContext().isActive) { failed = true; out.add("נעצר"); break }
+                        val subName = sub.optString("name")
+                        StatusBus.handler?.invoke("צעד ${i + 1}/${subs.size}: " + humanStatus(subName, sub))
+                        val r = executeTool(ctx, subName, sub)
+                        val treePart = r.substringAfter("--- עץ מסך עדכני (אין צורך ב-read_screen) ---", "")
+                        if (treePart.isNotBlank()) lastTree = treePart
+                        out.add("${i + 1}. $subName: " + r.substringBefore("\n--- עץ מסך עדכני").take(160))
+                        Audit.add(ctx, "batch ${i + 1}/${subs.size} $subName")
+                        if (r.startsWith("המשתמש דחה") || r.startsWith("חסום") || r.contains("נכשל") ||
+                            r.startsWith("לא נמצאה") || r.contains("אין אלמנט")) { failed = true; break }
+                        val wait = sub.optLong("wait_ms", 0).coerceIn(0, 1500)
+                        if (wait > 0) kotlinx.coroutines.delay(wait)
+                    }
+                    Audit.add(ctx, "batch ${if (failed) "נעצר" else "הושלם"}: ${out.size} פעולות, חסך ~${out.size} קריאות מודל")
+                    out.joinToString("\n") + if (lastTree.isNotBlank())
+                        "\n--- עץ מסך עדכני (אין צורך ב-read_screen) ---" + lastTree else ""
+                } }
+            "youtube_search" -> {
+                val q = args.optString("query")
+                val intent = Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))
+                    .setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (ctx.packageManager.resolveActivity(intent, 0) == null)
+                    "יוטיוב לא זמין לחיפוש ישיר. פתח את האפליקציה וחפש ידנית."
+                else { ctx.startActivity(intent); "נפתח חיפוש יוטיוב: $q" } }
+            "calendar_insert" -> {
+                val intent = Intent(Intent.ACTION_INSERT)
+                    .setData(android.provider.CalendarContract.Events.CONTENT_URI)
+                    .putExtra(android.provider.CalendarContract.Events.TITLE, args.optString("title"))
+                    .putExtra(android.provider.CalendarContract.Events.DESCRIPTION, args.optString("description"))
+                    .putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, args.optString("location"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val begin = args.optLong("begin_millis", 0)
+                if (begin > 0) intent.putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+                if (ctx.packageManager.resolveActivity(intent, 0) == null)
+                    "אין אפליקציית יומן זמינה ליצירת אירוע ישירה."
+                else { ctx.startActivity(intent); "נפתח אירוע חדש ביומן: ${args.optString("title")}" } }
+            "play_search" -> {
+                val q = args.optString("query")
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + Uri.encode(q)))
+                    .setPackage("com.android.vending").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (ctx.packageManager.resolveActivity(intent, 0) == null)
+                    "חנות Play לא זמינה לחיפוש ישיר."
+                else { ctx.startActivity(intent); "נפתח חיפוש בחנות: $q" } }
+            "save_recipe" -> {
+                val tr = args.optJSONArray("triggers") ?: JSONArray()
+                val st = args.optJSONArray("steps") ?: JSONArray()
+                val recipe = Recipe(args.optString("name"),
+                    (0 until tr.length()).map { tr.optString(it) }, args.optString("package"),
+                    (0 until st.length()).mapNotNull { st.optJSONObject(it) })
+                if (Recipes.add(ctx, recipe)) "מתכון נשמר: ${recipe.name} (עד 30, בלי צעדים רגישים)"
+                else "מתכון נדחה: רגיש/חסום, יותר מדי צעדים, או הגעת ל-30 מתכונים" }
             "mark_step" -> PlanState.mark(ctx, args.optInt("index", -1), args.optString("status", "done"), args.optString("evidence"))
             "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
                 "נשמר בזיכרון" else "לא נשמר (ריק או רגיש)"
@@ -724,7 +1033,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
     // spend another LLM round-trip on read_screen. Vision is event-based:
     // always-mode captures after actions; smart-mode only when the tree is
     // sparse or clicks keep failing.
-    if (name in listOf("launch_app", "click_element", "click_at", "type_text", "scroll", "press_back", "press_home")
+    if (name in listOf("launch_app", "click_element", "click_at", "type_text", "scroll", "press_back", "press_home", "youtube_search", "calendar_insert", "play_search")
         && svc != null && !result.startsWith("המשתמש דחה") && !result.startsWith("חסום")
         && !result.startsWith("לא נמצאה")) {
         if (name in listOf("click_element", "click_at"))
@@ -786,6 +1095,11 @@ fun humanStatus(name: String, args: JSONObject): String = when (name) {
     "device_info" -> "בודק את המכשיר…"
     "remember" -> "זוכר…"
     "mark_step" -> "מאמת שלב…"
+    "batch_actions" -> "מבצע כמה צעדים…"
+    "youtube_search" -> "מחפש ביוטיוב…"
+    "calendar_insert" -> "פותח אירוע ביומן…"
+    "play_search" -> "מחפש בחנות…"
+    "save_recipe" -> "שומר מתכון…"
     else -> "עובד…"
 }
 fun humanDone(name: String, result: String): String = when {
@@ -816,12 +1130,12 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
     val client = Http.client
     val vt0 = System.currentTimeMillis()
-    val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+    val req = Request.Builder().url(apiBase(base) + "/chat/completions")
         .header("Authorization", "Bearer $key")
         .post(body.toString().toRequestBody("application/json".toMediaType())).build()
     // 503 "content safety screening temporarily unavailable" = NVIDIA screening
     // outage (transient): retry with backoff. 422 = rejected: do not retry same image.
-    for (attempt in 0..2) {
+    for (attempt in 0..1) {
         val out = runCatching {
             client.newCall(req).execute().use { r ->
                 val txt = r.body?.string() ?: ""
@@ -834,12 +1148,12 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
             }
         }.getOrNull() ?: (null to true)
         if (out.first != null || !out.second) {
-            Audit.add(ctx, "קריאת מודל (ראייה): ${fmtSec(System.currentTimeMillis() - vt0)} שניות")
+            Audit.add(ctx, "קריאת מודל (ראייה): ${System.currentTimeMillis() - vt0}ms")
             return out.first
         }
-        if (attempt < 2) Thread.sleep(2000L * (attempt + 1) * (attempt + 1))
+        if (attempt < 1) Thread.sleep(1500L)
     }
-    Audit.add(ctx, "קריאת מודל (ראייה): ${fmtSec(System.currentTimeMillis() - vt0)} שניות (נכשל)")
+    Audit.add(ctx, "קריאת מודל (ראייה): ${System.currentTimeMillis() - vt0}ms (נכשל, חוזר לעץ)")
     return null
 }
 // Keep only the newest screen tree in history; older trees (and their vision
@@ -862,6 +1176,14 @@ fun pruneOldTrees(messages: JSONArray) {
 suspend fun agentInner(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val goal = history.lastOrNull { it.role == "user" }?.text ?: ""
+    StatusBus.handler = onStep
+    var recipeNote = ""
+    Recipes.exactMatch(ctx, goal)?.let { recipe ->
+        val done = runRecipe(ctx, recipe, onStep)
+        if (done != null) { PlanState.clear(); return done }
+        recipeNote = " המתכון המקומי '${recipe.name}' נכשל באמצע — המשך בעצמך מהמצב הנוכחי."
+        Audit.add(ctx, "מתכון ${recipe.name} נכשל, חוזר לסוכן")
+    }
     if (looksLikeDeviceTask(goal) && !isSimpleOneStep(goal)) {
         onStep("מתכנן שלבים…")
         val steps = planFor(ctx, base, key, model, goal)
@@ -887,12 +1209,13 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "בכלל: העדף תמיד לחיצה לפי אינדקס של אלמנט מתויג בעץ על פני click_at בקואורדינטות; קואורדינטות רק למה שאין לו אלמנט בעץ. " +
         "הרבה פקדים לא נראים כמו כפתור — הם פשוט טקסט לחיץ או תווית. לפני שאתה מחפש כפתור בתמונה, חפש בעץ המסך לפי טקסט ו-contentDescription את המילה שאתה צריך (למשל כותרת, שמור, חדש, חיפוש) ולחץ על האינדקס שלה, גם אם היא לא נראית כמו כפתור." +
         AgentMemory.promptBlock(ctx) +
-        planBlock +
+        planBlock + recipeNote +
+        " כשכמה צעדים הבאים כבר ידועים מהעץ, שלח אותם ב-batch_actions אחד (2-5) במקום קריאה לכל צעד. לחיפוש יוטיוב/חנות ולאירוע יומן העדף את קיצורי ה-Intent. " +
         " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
     history.filter { it.role == "user" || it.role == "assistant" }
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
-    var useReasoning = true
+    var useReasoning = model !in noReasoningModels
     var activeModel = model
     var retries = 0
     var finalChecks = 0
@@ -901,7 +1224,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         val body = JSONObject().put("model", activeModel).put("messages", messages).put("stream", false)
         if (useReasoning) body.put("reasoning_effort", "low")
         if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
-        val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
+        val req = Request.Builder().url(apiBase(base) + "/chat/completions")
             .header("Authorization", "Bearer $key")
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         val respText: String; val code: Int
@@ -909,9 +1232,12 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         try {
             client.newCall(req).execute().use { r -> code = r.code; respText = r.body?.string() ?: "" }
         } catch (e: Exception) { return "שגיאת רשת: ${e.message}" }
-        Audit.add(ctx, "קריאת מודל ($activeModel): ${fmtSec(System.currentTimeMillis() - mt0)} שניות")
+        Audit.add(ctx, "קריאת מודל ($activeModel): ${System.currentTimeMillis() - mt0}ms HTTP $code")
         if (code !in 200..299) {
-            if (useReasoning && respText.contains("reasoning", true)) { useReasoning = false; return@repeat }
+            if (useReasoning && (code == 400 || respText.contains("reasoning", true))) {
+                useReasoning = false; noReasoningModels.add(activeModel)
+                Audit.add(ctx, "reasoning_effort נדחה ($code) ל-$activeModel, ממשיך בלעדיו")
+                return@repeat }
             if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
             if (code == 503 || code == 429 || code >= 500) {
                 // Transient provider outage (e.g. NVIDIA safety screening down):
