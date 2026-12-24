@@ -59,6 +59,7 @@ import com.ohadapps.assistant.llm.backoffMs
 import com.ohadapps.assistant.llm.chooseModel
 import com.ohadapps.assistant.llm.parseRetryAfter
 import com.ohadapps.assistant.llm.resolveModel
+import com.ohadapps.assistant.llm.compactHistory
 import com.ohadapps.assistant.llm.textRoleFor
 import com.ohadapps.assistant.safety.FeatureFlags
 import com.ohadapps.assistant.ui.ChatSidebar
@@ -199,6 +200,7 @@ fun visionMode(ctx: Context): String {
     return if (prefs.getBoolean("screenshots_on", true)) "smart" else "tree"
 }
 var failedClicks = 0
+@Volatile var lastLaunchedPkg: String = ""
 fun treeIsSparse() = AssistantAccessibilityService.lastNodes
     .count { it.text.isNotBlank() || it.desc.isNotBlank() || it.clickable || it.editable } < 3
 
@@ -293,6 +295,9 @@ fun App(ctx: Context) {
     var ttsOn by remember { mutableStateOf(FeatureFlags.tts(ctx)) }
     var autoModel by remember { mutableStateOf(FeatureFlags.autoModel(ctx)) }
     var codeMode by remember { mutableStateOf(FeatureFlags.codeMode(ctx)) }
+    var longGoal by remember { mutableStateOf(FeatureFlags.longGoal(ctx)) }
+    var autoRecipe by remember { mutableStateOf(FeatureFlags.autoRecipe(ctx)) }
+    var checkpoint by remember { mutableStateOf(Checkpoints.load(ctx)) }
     var pendingAttachment by remember {
         mutableStateOf<Triple<Uri, String, String>?>(null) } // uri, name, mime
     var conversationFiles by remember {
@@ -374,7 +379,7 @@ fun App(ctx: Context) {
         loadConversation(id)
     }
     // Refresh sidebar after a run finishes (title / order / telegram chats)
-    LaunchedEffect(busy) { if (!busy) refreshChats() }
+    LaunchedEffect(busy) { if (!busy) { refreshChats(); checkpoint = Checkpoints.load(ctx) } }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
         // Dynamic-Island style header pill
@@ -607,8 +612,14 @@ fun App(ctx: Context) {
                     FlagRow("בחירת מודל אוטומטית", "כבוי = ידני לכל תפקיד, כשלון עוצר ומדווח. דלוק = בחירה לפי מדידות במכשיר, עם הודעה על כל בחירה/מעבר", autoModel) {
                         autoModel = it; FeatureFlags.set(ctx, FeatureFlags.AUTO_MODEL, it)
                     }
-                    FlagRow("מצב קוד", "מתג שמור — יחובר בשלב הבא", codeMode) {
+                    FlagRow("מצב קוד", "תפקיד מודל קוד לבקשות (ידני/אוטומטי לפי המתג למעלה)", codeMode) {
                         codeMode = it; FeatureFlags.set(ctx, FeatureFlags.CODE_MODE, it)
+                    }
+                    FlagRow("מצב מטרה ארוכה", "תקציב צעדים מורחב, זיהוי תקיעה, ונקודת המשך ששורדת סגירת אפליקציה", longGoal) {
+                        longGoal = it; FeatureFlags.set(ctx, FeatureFlags.LONG_GOAL, it)
+                    }
+                    FlagRow("שמירת מתכון אוטומטית", "אחרי משימה מורכבת שאומתה: דלוק = נשמר לבד, כבוי = הצעה שקטה לאישור בהגדרות", autoRecipe) {
+                        autoRecipe = it; FeatureFlags.set(ctx, FeatureFlags.AUTO_RECIPE, it)
                     }
                     FlagRow("צילומי מסך", "כבוי = עץ מהיר בלבד; דלוק = ראייה חכמה (פירוט למעלה)",
                         visionModeSel != "tree") { on ->
@@ -694,6 +705,27 @@ fun App(ctx: Context) {
             Text("מתכונים מקומיים", style = MaterialTheme.typography.titleMedium)
             Text("ביטוי מדויק מריץ צעדים מקומית בלי קריאות מודל בין צעדים. עד 30, בלי אפליקציות רגישות.",
                 style = MaterialTheme.typography.bodySmall)
+            var pendingRecipe by remember { mutableStateOf(PendingRecipe.load(ctx)) }
+            pendingRecipe?.let { pr ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(18.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("הצעת מתכון מהמשימה האחרונה: ${pr.name}")
+                        Text("${pr.steps.size} צעדים בטוחים לפי טקסט נראה — לשמור?",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Button(shape = RoundedCornerShape(50), onClick = {
+                        if (Recipes.add(ctx, pr)) recipeEntries = Recipes.load(ctx)
+                        PendingRecipe.clear(ctx); pendingRecipe = null
+                    }) { Text("שמור") }
+                    Spacer(Modifier.width(6.dp))
+                    OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                        PendingRecipe.clear(ctx); pendingRecipe = null
+                    }) { Text("דחה") }
+                }
+            }
             if (recipeEntries.isEmpty()) Text("אין מתכונים.")
             else recipeEntries.forEach { r ->
                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -869,6 +901,38 @@ fun App(ctx: Context) {
             if (voiceNote.isNotBlank())
                 Text(voiceNote, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.secondary)
+            checkpoint?.takeIf { !busy }?.let { cp ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(24.dp))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("מטרה לא גמורה: ${cp.goal.take(80)}",
+                            style = MaterialTheme.typography.bodyMedium)
+                        Text("הושלמו ${cp.doneSteps.size} מתוך ${cp.plan.size} שלבים — אפשר להמשיך מאיפה שעצרנו.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Button(shape = RoundedCornerShape(50), onClick = {
+                        val resume = "המשך את המטרה: ${cp.goal}" +
+                            if (cp.doneSteps.isNotEmpty())
+                                ". כבר הושלם ואומת: " + cp.doneSteps.joinToString(", ") +
+                                ". המשך מהשלב הבא ואמת כל שלב." else ""
+                        msgs.add(Msg("user", resume))
+                        val started = AgentRunner.start(ctx, msgs.toList(),
+                            onStep = { step -> scope.launch { msgs.add(Msg("step", step)) } },
+                            onDone = { reply, cancelled -> scope.launch {
+                                msgs.add(if (cancelled) Msg("step", "הופסק על ידי המשתמש")
+                                         else Msg("assistant", reply))
+                                checkpoint = Checkpoints.load(ctx); refreshChats()
+                            } })
+                        if (!started) msgs.add(Msg("step", "עסוק במשימה קודמת — עצור אותה קודם"))
+                    }) { Text("המשך מטרה") }
+                    Spacer(Modifier.width(6.dp))
+                    OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                        Checkpoints.clear(ctx); checkpoint = null
+                    }) { Text("מחק") }
+                }
+            }
             pendingAttachment?.let { (_, name, mime) ->
                 Row(verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -1391,6 +1455,7 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
                 if (BLOCKED.any { it in resolvedPkg }) { Audit.add(ctx, "נחסם פתיחה: $resolvedPkg"); return "חסום: אפליקציה רגישה. לא פותח." }
                 if (launch == null) "לא נמצאה אפליקציה: $q"
                 else { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(launch)
+                    lastLaunchedPkg = resolvedPkg
                     AgentMemory.add(ctx, "אפליקציה: $q = $label ($resolvedPkg)")
                     "נפתחה: $label" }
             }
@@ -1743,6 +1808,38 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         recipeNote = " המתכון המקומי '${recipe.name}' נכשל באמצע — המשך בעצמך מהמצב הנוכחי."
         Audit.add(ctx, "מתכון ${recipe.name} נכשל, חוזר לסוכן")
     }
+    val longGoal = FeatureFlags.longGoal(ctx)
+    val stepBudget = if (longGoal) 80 else 28
+    val stall = StallDetector()
+    val recorded = mutableListOf<RecordedAction>()
+    fun saveCheckpoint() {
+        if (!longGoal) return
+        Checkpoints.save(ctx, GoalCheckpoint(goal,
+            PlanState.steps.map { it.title },
+            PlanState.steps.filter { it.status == "done" }.map { it.title },
+            System.currentTimeMillis()))
+    }
+    // Verified success: clear checkpoint + offer/save a learned recipe.
+    fun finishSuccess(answer: String): String {
+        Checkpoints.clear(ctx)
+        val verified = PlanState.steps.isNotEmpty() &&
+            PlanState.steps.all { it.status == "done" }
+        if (verified) {
+            recipeFromActions(goal, recorded)?.let { recipe ->
+                if (FeatureFlags.autoRecipe(ctx)) {
+                    if (Recipes.add(ctx, recipe)) {
+                        Audit.add(ctx, "מתכון נלמד ונשמר אוטומטית: ${recipe.name}")
+                        onStep("💡 שמרתי את התהליך כמתכון מקומי: ${recipe.name}")
+                    }
+                } else {
+                    PendingRecipe.save(ctx, recipe)
+                    Audit.add(ctx, "הוצע מתכון נלמד: ${recipe.name} (ממתין לאישור בהגדרות)")
+                    onStep("💡 אפשר לשמור את התהליך כמתכון מקומי — אישור בהגדרות ← מתכונים.")
+                }
+            }
+        }
+        return answer
+    }
     if (looksLikeDeviceTask(goal) && !isSimpleOneStep(goal)) {
         onStep("מתכנן שלבים…")
         val steps = planFor(ctx, base, key, activeModel, goal)
@@ -1750,6 +1847,8 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         Audit.add(ctx, "תוכנית: " + steps.joinToString(" ← ") { it.title })
         onStep("תוכנית:\n" + PlanState.render())
     } else PlanState.clear()
+    saveCheckpoint()
+    if (longGoal) Audit.add(ctx, "מצב מטרה ארוכה: תקציב $stepBudget צעדים, checkpoint נשמר")
     val planBlock = if (PlanState.steps.isEmpty()) "" else
         " תוכנית הביצוע (בצע בסדר, שלב אחרי שלב): " +
         PlanState.steps.mapIndexed { i, st -> "${i}. ${st.title} (אימות: ${st.verify})" }.joinToString("; ") +
@@ -1772,13 +1871,18 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         planBlock + recipeNote +
         " כשכמה צעדים הבאים כבר ידועים מהעץ, שלח אותם ב-batch_actions אחד (2-5) במקום קריאה לכל צעד. לחיפוש יוטיוב/חנות ולאירוע יומן העדף את קיצורי ה-Intent. " +
         " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
-    history.filter { it.role == "user" || it.role == "assistant" }
+    val compaction = compactHistory(history)
+    if (compaction.compacted > 0) {
+        Audit.add(ctx, "כיווץ הקשר: ${compaction.compacted} הודעות ישנות סוכמו מקומית, האחרונות נשמרו מלאות")
+        onStep("כווצתי היסטוריה ארוכה כדי להמשיך ביעילות…")
+    }
+    compaction.messages
         .forEach { messages.put(JSONObject().put("role", it.role).put("content", it.text)) }
     var useTools = true
     var useReasoning = activeModel !in noReasoningModels
     var retries = 0
     var finalChecks = 0
-    repeat(28) {
+    repeat(stepBudget) {
         pruneOldTrees(messages)
         val body = JSONObject().put("model", activeModel).put("messages", messages).put("stream", false)
         if (useReasoning) body.put("reasoning_effort", "low")
@@ -1867,8 +1971,8 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
             if (failed.isNotEmpty())
                 return answer + "\n⚠️ שלבים שנכשלו: " + failed.joinToString(", ") { it.title }
             if (PlanState.steps.isNotEmpty())
-                return answer + "\n✓ כל שלבי התוכנית אומתו על המסך."
-            return answer
+                return finishSuccess(answer + "\n✓ כל שלבי התוכנית אומתו על המסך.")
+            return finishSuccess(answer)
         }
         messages.put(message)
         for (i in 0 until toolCalls.length()) {
@@ -1877,8 +1981,35 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
             val name = fn.getString("name")
             val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
             onStep(humanStatus(name, args))
+            val clickLabel = if (name == "click_element")
+                AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))
+                    ?.let { it.text.ifBlank { it.desc } } ?: "" else ""
             var result = executeTool(ctx, name, args)
             Audit.add(ctx, "$name ← ${result.take(500)}")
+            val toolOk = !result.startsWith("המשתמש דחה") && !result.startsWith("חסום") &&
+                !result.contains("נכשל") && !result.startsWith("לא נמצאה")
+            if (toolOk) when (name) {
+                "launch_app" -> if (lastLaunchedPkg.isNotBlank())
+                    recorded.add(RecordedAction("launch", pkg = lastLaunchedPkg))
+                "click_element" -> if (clickLabel.isNotBlank())
+                    recorded.add(RecordedAction("click_text", clickLabel))
+                "type_text" -> recorded.add(RecordedAction("type_text", args.optString("text")))
+                "scroll" -> recorded.add(RecordedAction("scroll", args.optString("direction", "down")))
+                "press_back" -> recorded.add(RecordedAction("back"))
+                "press_home" -> recorded.add(RecordedAction("home"))
+            }
+            if (name == "mark_step") saveCheckpoint()
+            if (stall.record(name, args.toString(), result)) {
+                Audit.add(ctx, "זיהוי תקיעה: $name עם אותם ארגומנטים ותוצאה 3 פעמים — עוצר")
+                onStep("⚠️ נתקעתי על אותה פעולה 3 פעמים — עוצר ומדווח.")
+                saveCheckpoint()
+                return "עצרתי כי נתקעתי: הכלי $name חזר עם אותם ארגומנטים ואותה תוצאה 3 פעמים. " +
+                    "המטרה: $goal. " +
+                    if (PlanState.incomplete().isNotEmpty())
+                        "שלבים שלא הושלמו: " + PlanState.incomplete().joinToString(", ") { it.title } + ". "
+                    else "" +
+                    if (longGoal) "המצב נשמר — אפשר להמשיך מהצ׳אט עם כפתור ׳המשך מטרה׳." else "נסה לנסח אחרת או לבדוק את המסך."
+            }
             if (result.contains("[SCREENSHOT_ATTACHED]")) {
                 onStep("מסתכל על המסך…")
                 val vision = visionDescribe(ctx, base, key, result.substringBefore("[SCREENSHOT_ATTACHED]"))
@@ -1891,5 +2022,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
             messages.put(JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id")).put("content", result))
         }
     }
-    return "עצרתי אחרי צעדים רבים." + if (PlanState.incomplete().isEmpty()) "" else "\n⚠️ לא הושלם: " + PlanState.incomplete().joinToString(", ") { it.title }
+    saveCheckpoint()
+    return "עצרתי אחרי $stepBudget צעדים." + if (PlanState.incomplete().isEmpty()) "" else "\n⚠️ לא הושלם: " + PlanState.incomplete().joinToString(", ") { it.title } +
+        if (longGoal) "\nהמצב נשמר — אפשר להמשיך עם כפתור ׳המשך מטרה׳ בצ׳אט." else 
 }
