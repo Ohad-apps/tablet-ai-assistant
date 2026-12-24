@@ -11,8 +11,8 @@ android {
         applicationId = "com.ohadapps.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "0.9.7"
+        versionCode = 27
+        versionName = "0.9.8"
     }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
