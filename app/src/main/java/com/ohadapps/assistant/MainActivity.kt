@@ -63,7 +63,16 @@ import com.ohadapps.assistant.llm.compactHistory
 import com.ohadapps.assistant.llm.textRoleFor
 import com.ohadapps.assistant.safety.FeatureFlags
 import com.ohadapps.assistant.ui.ChatSidebar
+import com.ohadapps.assistant.ui.CodeSegment
 import com.ohadapps.assistant.ui.ProjectDialog
+import com.ohadapps.assistant.ui.codeFileName
+import com.ohadapps.assistant.ui.codeModePromptBlock
+import com.ohadapps.assistant.ui.hasCodeBlock
+import com.ohadapps.assistant.ui.parseCodeBlocks
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import com.ohadapps.assistant.voice.SpeechInput
 import com.ohadapps.assistant.voice.Tts
 import com.ohadapps.assistant.files.AttachmentKind
@@ -612,7 +621,7 @@ fun App(ctx: Context) {
                     FlagRow("בחירת מודל אוטומטית", "כבוי = ידני לכל תפקיד, כשלון עוצר ומדווח. דלוק = בחירה לפי מדידות במכשיר, עם הודעה על כל בחירה/מעבר", autoModel) {
                         autoModel = it; FeatureFlags.set(ctx, FeatureFlags.AUTO_MODEL, it)
                     }
-                    FlagRow("מצב קוד", "תפקיד מודל קוד לבקשות (ידני/אוטומטי לפי המתג למעלה)", codeMode) {
+                    FlagRow("מצב קוד", "בקשות הולכות למודל הקוד, בלוקי קוד בצ׳אט עם העתק/שמור לקובץ בפרויקט (בלי IDE/קומפיילר)", codeMode) {
                         codeMode = it; FeatureFlags.set(ctx, FeatureFlags.CODE_MODE, it)
                     }
                     FlagRow("מצב מטרה ארוכה", "תקציב צעדים מורחב, זיהוי תקיעה, ונקודת המשך ששורדת סגירת אפליקציה", longGoal) {
@@ -857,8 +866,46 @@ fun App(ctx: Context) {
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
                                     else MaterialTheme.colorScheme.secondary)
-                            Text(m.text, color = if (isUser) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurface)
+                            if (!isUser && hasCodeBlock(m.text)) {
+                                // Stage 7: fenced code -> clean LTR monospace
+                                // box with copy + save-to-project.
+                                var codeIdx = 0
+                                parseCodeBlocks(m.text).forEach { seg ->
+                                    when (seg) {
+                                        is CodeSegment.Text -> Text(seg.text,
+                                            color = MaterialTheme.colorScheme.onSurface)
+                                        is CodeSegment.Code -> {
+                                            codeIdx++
+                                            val idx = codeIdx
+                                            CodeBlockView(seg.language, seg.code,
+                                                onCopyNote = { note ->
+                                                    msgs.add(Msg("step", note)) },
+                                                onSave = {
+                                                    val name = codeFileName(
+                                                        seg.language, idx)
+                                                    val file = writeProjectTextFile(
+                                                        ctx, name, seg.code)
+                                                    val convId =
+                                                        Store.activeConversationId(ctx)
+                                                    val pid = Store.activeProjectId(ctx)
+                                                        .takeIf { it > 0 }
+                                                    Store.addFileRef(ctx, pid,
+                                                        convId.takeIf { it > 0 },
+                                                        Uri.fromFile(file).toString(),
+                                                        file.name, "text/plain")
+                                                    Audit.add(ctx,
+                                                        "מצב קוד: נשמר בלוק קוד לקובץ ${file.name}")
+                                                    msgs.add(Msg("step",
+                                                        "📎 נוצר קובץ: ${file.name}"))
+                                                    refreshChats()
+                                                })
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text(m.text, color = if (isUser) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurface)
+                            }
                             // Attached/created file card with open/share.
                             val fileName = Regex("📎 (?:קובץ מצורף|תמונה מצורפת|נוצר קובץ): ([^\\n(]+)")
                                 .find(m.text)?.groupValues?.get(1)?.trim()
@@ -1058,6 +1105,41 @@ fun App(ctx: Context) {
 }
 
 
+
+// Stage 7 code block: monospace, always LTR, sage-tinted clean box.
+@Composable
+fun CodeBlockView(language: String, code: String,
+                  onCopyNote: (String) -> Unit, onSave: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant,
+                RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(language.ifBlank { "קוד" },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.weight(1f))
+            OutlinedButton(shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                onClick = {
+                    clipboard.setText(AnnotatedString(code))
+                    onCopyNote("הקוד הועתק ✓")
+                }) { Text("העתק") }
+            Spacer(Modifier.width(6.dp))
+            OutlinedButton(shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                onClick = onSave) { Text("שמור לקובץ") }
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Text(code, fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()))
+        }
+    }
+}
 
 // Small persistent on-device agent memory: app names/locations, successful
 // flows, user preferences. No sensitive data (blocked keywords), capped.
@@ -1816,6 +1898,8 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         history.sumOf { it.text.length })
     val initialChoice = resolveModel(ctx, role, onStep = onStep)
     var activeModel = initialChoice.model
+    if (role == ModelRole.CODE)
+        onStep("מצב קוד דלוק — מודל קוד: $activeModel")
     val autoMode = initialChoice.auto
     val triedModels = mutableSetOf(activeModel)
     var recipeNote = ""
@@ -1885,6 +1969,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "הרבה פקדים לא נראים כמו כפתור — הם פשוט טקסט לחיץ או תווית. לפני שאתה מחפש כפתור בתמונה, חפש בעץ המסך לפי טקסט ו-contentDescription את המילה שאתה צריך (למשל כותרת, שמור, חדש, חיפוש) ולחץ על האינדקס שלה, גם אם היא לא נראית כמו כפתור." +
         AgentMemory.promptBlock(ctx) +
         activeProjectPromptBlock(ctx) +
+        (if (FeatureFlags.codeMode(ctx)) codeModePromptBlock() else "") +
         planBlock + recipeNote +
         " כשכמה צעדים הבאים כבר ידועים מהעץ, שלח אותם ב-batch_actions אחד (2-5) במקום קריאה לכל צעד. לחיפוש יוטיוב/חנות ולאירוע יומן העדף את קיצורי ה-Intent. " +
         " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
