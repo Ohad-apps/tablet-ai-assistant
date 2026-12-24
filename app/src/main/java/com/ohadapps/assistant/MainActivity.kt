@@ -124,8 +124,25 @@ object Audit {
     }
 }
 
-fun screenshotsOn(ctx: Context): Boolean =
-    ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("screenshots_on", true)
+// One shared OkHttp client: connection pool + keep-alive, no new TCP/TLS per step.
+object Http {
+    val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true).build()
+}
+fun fmtSec(ms: Long) = String.format(java.util.Locale.US, "%.1f", ms / 1000.0)
+
+// Vision mode: "tree" (fast, no screenshots) / "smart" (event-based fallback) /
+// "always" (screenshot after task start and after actions). Migrates old toggle.
+fun visionMode(ctx: Context): String {
+    val prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    prefs.getString("vision_mode", null)?.let { return it }
+    return if (prefs.getBoolean("screenshots_on", true)) "smart" else "tree"
+}
+var failedClicks = 0
+fun treeIsSparse() = AssistantAccessibilityService.lastNodes
+    .count { it.text.isNotBlank() || it.desc.isNotBlank() || it.clickable || it.editable } < 3
 
 val BLOCKED = listOf("bank", "paypal", "bit", "paybox", "leumi", "hapoalim", "discount", "mizrahi", "wallet")
 
@@ -146,7 +163,7 @@ fun App(ctx: Context) {
     var job by remember { mutableStateOf<Job?>(null) }
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
-    var shotsOn by remember { mutableStateOf(prefs.getBoolean("screenshots_on", true)) }
+    var visionModeSel by remember { mutableStateOf(visionMode(ctx)) }
     LaunchedEffect(Unit) { Audit.load(ctx) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
@@ -231,19 +248,27 @@ fun App(ctx: Context) {
                 })
             }
             Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
-                    .padding(horizontal = 18.dp, vertical = 8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text("צילומי מסך", style = MaterialTheme.typography.titleMedium)
-                    Text(if (shotsOn) "פעיל: צילום עם מספרים מוצלב עם מבנה המסך — מדויק יותר, איטי יותר."
-                        else "כבוי: מבנה מסך בלבד — מהיר יותר, בלי תמונה למודל הראייה.",
-                        style = MaterialTheme.typography.bodySmall)
+            Column(modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(28.dp))
+                    .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                Text("צילומי מסך / ראייה", style = MaterialTheme.typography.titleMedium)
+                Text(when (visionModeSel) {
+                    "tree" -> "עץ מהיר בלבד: מבנה מסך בלבד, בלי תמונה — הכי מהיר."
+                    "always" -> "תמיד: צילום אחרי תחילת המשימה ואחרי פעולות, מוצלב עם העץ — מדויק, איטי יותר."
+                    else -> "ראייה חכמה אוטומטית בגיבוי: צילום רק כשהעץ ריק/דליל או אחרי שתי לחיצות שנכשלו."
+                }, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    listOf("tree" to "עץ מהיר בלבד", "smart" to "ראייה חכמה", "always" to "תמיד").forEach { (mode, label) ->
+                        Box(Modifier.padding(end = 6.dp)
+                            .background(if (visionModeSel == mode) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(50))
+                            .clickable { visionModeSel = mode; prefs.edit().putString("vision_mode", mode).apply() }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)) {
+                            Text(label, color = if (visionModeSel == mode) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 }
-                Switch(checked = shotsOn, onCheckedChange = {
-                    shotsOn = it; prefs.edit().putBoolean("screenshots_on", it).apply()
-                })
             }
             Spacer(Modifier.height(16.dp))
             var memoryEntries by remember { mutableStateOf(AgentMemory.load(ctx)) }
@@ -444,7 +469,7 @@ object PlanState {
         if (next >= 0) updated[next].status = "active"
         steps = updated
         Audit.add(ctx, "שלב אומת ✓: ${cur.title} — ${cur.evidence}")
-        return if (next >= 0) "שלב ${index + 1} אומת ✓. השלב הבא: ${updated[next].title}. בצע אותו, קרא מסך לאימות, וסמן mark_step."
+        return if (next >= 0) "שלב ${index + 1} אומת ✓. השלב הבא: ${updated[next].title}. בצע אותו, אמת מהעץ המצורף לתוצאה, וסמן mark_step."
                else "שלב ${index + 1} אומת ✓. כל השלבים הושלמו ואומתו. עכשיו בדוק מול הבקשה המקורית וסיים בתשובה קצרה."
     }
 }
@@ -454,9 +479,23 @@ val DEVICE_TASK_WORDS = listOf("פתח", "תפתח", "צור", "תיצור", "ה
     "הפעל", "סגור", "מחק", "ערוך", "שנה", "open", "create", "add", "write", "type", "send", "click")
 fun looksLikeDeviceTask(text: String) = DEVICE_TASK_WORDS.any { text.contains(it, ignoreCase = true) }
 
+// One-step requests skip the planner call entirely; anything with details or
+// multiple actions keeps full planning + verification.
+fun isSimpleOneStep(text: String): Boolean {
+    val t = text.trim()
+    val complex = listOf("כותרת", "תוכן", "ושלח", "ותשלח", "ואז", "אחר כך", "פגישה", "אירוע",
+        "צור", "תיצור", "הוסף", "תוסיף", "כתוב", "תכתוב", "הקלד", "קבע", "תקבע", "חפש", "תחפש",
+        "מחק", "ערוך", "שנה", " and ", " then ")
+    if (complex.any { t.contains(it, ignoreCase = true) }) return false
+    if (Regex("^(פתח|תפתח|open|launch)\\s+\\S+(\\s+\\S+)?$").matches(t)) return true
+    if (t.contains("http://") || t.contains("https://")) return true
+    if (listOf("מה השעה", "מידע על המכשיר", "device info").any { t.contains(it, true) }) return true
+    return false
+}
+
 // Planner call: same fast text model, no tools. Returns checklist steps with
 // observable verify criteria. Falls back to a generic verify-ended plan.
-fun planFor(base: String, key: String, model: String, goal: String): List<PlanStep> {
+fun planFor(ctx: Context, base: String, key: String, model: String, goal: String): List<PlanStep> {
     val fallback = listOf(
         PlanStep("בצע את הבקשה", ""),
         PlanStep("ודא על המסך שהבקשה הושלמה במלואה", ""))
@@ -468,7 +507,7 @@ fun planFor(base: String, key: String, model: String, goal: String): List<PlanSt
     val body = JSONObject().put("model", model).put("stream", false).put("max_tokens", 500)
         .put("temperature", 0).put("reasoning_effort", "low")
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
-    val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    val client = Http.client
     fun call(b: JSONObject): String? = runCatching {
         val rq = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
             .header("Authorization", "Bearer $key")
@@ -479,8 +518,10 @@ fun planFor(base: String, key: String, model: String, goal: String): List<PlanSt
                 .getJSONObject(0).getJSONObject("message").optString("content")
         }
     }.getOrNull()
+    val t0 = System.currentTimeMillis()
     val content = call(body) ?: call(JSONObject(body.toString()).apply { remove("reasoning_effort") })
-        ?: return fallback
+    Audit.add(ctx, "קריאת מודל (תכנון): ${fmtSec(System.currentTimeMillis() - t0)} שניות")
+    if (content == null) return fallback
     val jsonText = content.substringAfter("{", "").let { if (it.isBlank()) "" else "{$it" }
         .substringBeforeLast("}", "").let { if (it.isBlank()) "" else "$it}" }
     val arr = runCatching { JSONObject(jsonText).optJSONArray("steps") }.getOrNull() ?: return fallback
@@ -493,19 +534,19 @@ fun planFor(base: String, key: String, model: String, goal: String): List<PlanSt
 }
 
 val TOOLS_JSON = """
-[{"type":"function","function":{"name":"launch_app","description":"Open an installed app by Hebrew or English name or package. Call this directly with the name the user said (e.g. יוטיוב, דפדפן); do NOT call list_apps first to check if it exists.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
+[{"type":"function","function":{"name":"launch_app","description":"Open an installed app by Hebrew or English name or package. Call this directly with the name the user said (e.g. יוטיוב, דפדפן); do NOT call list_apps first. Returns the fresh screen tree.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
 {"type":"function","function":{"name":"list_apps","description":"Search installed launchable apps. Always pass query (Hebrew or English, e.g. יוטיוב) when looking for a specific app; empty query lists all.","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}},
 {"type":"function","function":{"name":"search_files","description":"Search files on device by name","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
 {"type":"function","function":{"name":"open_url","description":"Open a URL in browser","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
-{"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree (accessibility). Use before clicking.","parameters":{"type":"object","properties":{}}}},
-{"type":"function","function":{"name":"click_element","description":"Click element by index from read_screen (needs user approval)","parameters":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}}},
+{"type":"function","function":{"name":"read_screen","description":"Read current screen UI tree. Action tools already return the fresh tree, so call this only when no fresh tree was attached or it looks stale.","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"click_element","description":"Click element by index from the latest tree (needs user approval). Returns the fresh screen tree; do not call read_screen after it.","parameters":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}}},
 {"type":"function","function":{"name":"click_at","description":"Click at normalized screen coordinates x,y in 0..1000 from the screenshot vision analysis (needs user approval). Prefer click_element when a tree index matches.","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"label":{"type":"string"}},"required":["x","y"]}}},
-{"type":"function","function":{"name":"type_text","description":"Type into focused field (needs user approval)","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},
-{"type":"function","function":{"name":"scroll","description":"Scroll screen up or down","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}}},
-{"type":"function","function":{"name":"press_back","description":"Press Android back","parameters":{"type":"object","properties":{}}}},
-{"type":"function","function":{"name":"press_home","description":"Press Android home","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"type_text","description":"Type into focused field (needs user approval). Returns the fresh screen tree.","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},
+{"type":"function","function":{"name":"scroll","description":"Scroll screen up or down. Returns the fresh screen tree.","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}}},
+{"type":"function","function":{"name":"press_back","description":"Press Android back. Returns the fresh screen tree.","parameters":{"type":"object","properties":{}}}},
+{"type":"function","function":{"name":"press_home","description":"Press Android home. Returns the fresh screen tree.","parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"remember","description":"Save a small non-sensitive fact to on-device memory: user preference, app name/location learned, or a flow that worked. Never save passwords, keys, codes, banking or personal IDs.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}},
-{"type":"function","function":{"name":"mark_step","description":"Mark a plan step done ONLY after reading the screen and seeing its verify evidence, or failed after a real attempt. The app checks quoted verify text against the real screen and rejects false completion.","parameters":{"type":"object","properties":{"index":{"type":"integer"},"status":{"type":"string","enum":["done","failed"]},"evidence":{"type":"string"}},"required":["index","status"]}}},
+{"type":"function","function":{"name":"mark_step","description":"Mark a plan step done ONLY after seeing its verify evidence in the latest attached tree (or a fresh read_screen), or failed after a real attempt. The app checks quoted verify text against the real screen and rejects false completion.","parameters":{"type":"object","properties":{"index":{"type":"integer"},"status":{"type":"string","enum":["done","failed"]},"evidence":{"type":"string"}},"required":["index","status"]}}},
 {"type":"function","function":{"name":"device_info","description":"Device model, Android version, current time","parameters":{"type":"object","properties":{}}}}]
 """
 
@@ -592,18 +633,18 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
         val pkg = svc.currentPackage().lowercase()
         if (BLOCKED.any { it in pkg }) { Audit.add(ctx, "נחסם (רשימת חסימה): $pkg"); return "חסום: אפליקציה רגישה ($pkg). לא מבצע פעולות שם." }
     }
-    return try {
+    val result = try {
         when (name) {
             "click_element" -> {
                 AssistantAccessibilityService.lastNodes.getOrNull(args.optInt("index"))?.let {
                     TapMarker.show(ctx, it.bounds.centerX().toFloat(), it.bounds.centerY().toFloat()) }
-                kotlinx.coroutines.delay(750)
+                kotlinx.coroutines.delay(250)
                 svc!!.clickIndex(args.optInt("index")) }
             "click_at" -> {
                 val dm = ctx.resources.displayMetrics
                 val x = args.optInt("x") / 1000f * dm.widthPixels
                 val y = args.optInt("y") / 1000f * dm.heightPixels
-                TapMarker.show(ctx, x, y); kotlinx.coroutines.delay(750)
+                TapMarker.show(ctx, x, y); kotlinx.coroutines.delay(250)
                 svc!!.tapAt(x, y, args.optString("label").ifBlank { "נקודה" }) }
             "type_text" -> svc!!.typeIntoFocused(args.optString("text"))
             "scroll" -> svc!!.swipe(args.optString("direction") == "down")
@@ -661,12 +702,16 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             }
             "read_screen" -> {
                 val tree = svc!!.readScreen()
-                if (!screenshotsOn(ctx))
-                    tree + "\n(צילומי מסך כבויים בהגדרות — מבנה מסך בלבד, בלי תמונה. לחץ לפי אינדקס/תווית בעץ.)"
-                else {
-                    val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
-                    if (shot == null) tree + "\n(צילום מסך לא זמין — ממשיך לפי מבנה המסך בלבד)"
-                    else tree + "\n[SCREENSHOT_ATTACHED]"
+                when {
+                    visionMode(ctx) == "tree" ->
+                        tree + "\n(עץ מהיר בלבד — בלי תמונה. לחץ לפי אינדקס/תווית בעץ.)"
+                    visionMode(ctx) == "smart" && !treeIsSparse() && failedClicks < 2 ->
+                        tree + "\n(ראייה חכמה: העץ מספיק, בלי צילום הפעם.)"
+                    else -> {
+                        val shot = runCatching { svc.captureScreen(ctx) }.getOrNull()
+                        if (shot == null) tree + "\n(צילום מסך לא זמין — ממשיך לפי מבנה המסך בלבד)"
+                        else tree + "\n[SCREENSHOT_ATTACHED]"
+                    }
                 } }
             "mark_step" -> PlanState.mark(ctx, args.optInt("index", -1), args.optString("status", "done"), args.optString("evidence"))
             "remember" -> if (AgentMemory.add(ctx, args.optString("fact")))
@@ -675,6 +720,26 @@ suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
             else -> "כלי לא מוכר: $name"
         }
     } catch (e: Exception) { "שגיאת כלי $name: ${e.message}" }
+    // Attach the fresh filtered tree to action results so the model does not
+    // spend another LLM round-trip on read_screen. Vision is event-based:
+    // always-mode captures after actions; smart-mode only when the tree is
+    // sparse or clicks keep failing.
+    if (name in listOf("launch_app", "click_element", "click_at", "type_text", "scroll", "press_back", "press_home")
+        && svc != null && !result.startsWith("המשתמש דחה") && !result.startsWith("חסום")
+        && !result.startsWith("לא נמצאה")) {
+        if (name in listOf("click_element", "click_at"))
+            failedClicks = if (result.contains("נכשל") || result.contains("אין אלמנט")) failedClicks + 1 else 0
+        svc.waitForStable()
+        val pkgNow = svc.currentPackage().lowercase()
+        if (BLOCKED.any { it in pkgNow }) return result + "\n(המסך הנוכחי רגיש — לא קורא אותו.)"
+        val tree = svc.readScreen()
+        val wantShot = visionMode(ctx) == "always" ||
+            (visionMode(ctx) == "smart" && (treeIsSparse() || failedClicks >= 2))
+        val shot = if (wantShot) runCatching { svc.captureScreen(ctx) }.getOrNull() else null
+        return result + "\n--- עץ מסך עדכני (אין צורך ב-read_screen) ---\n" + tree +
+            if (shot != null) "\n[SCREENSHOT_ATTACHED]" else ""
+    }
+    return result
 }
 
 
@@ -688,19 +753,23 @@ val CHAIN = listOf(
 )
 
 suspend fun agent(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
-    // Active screen mirroring during the run: capture every 4s, overwrite the
-    // single local copy. Skips sensitive apps. Never stored in any cloud.
-    val mirror = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-        while (true) {
+    // No periodic screenshot timer. In always-mode only: one capture a few
+    // seconds after the task starts, then captures ride on action results.
+    val t0 = System.currentTimeMillis()
+    failedClicks = 0
+    val starter = if (visionMode(ctx) == "always")
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            kotlinx.coroutines.delay(2500)
             val svc = AssistantAccessibilityService.instance
             val pkg = svc?.currentPackage()?.lowercase() ?: ""
-            if (screenshotsOn(ctx) && svc != null && BLOCKED.none { it in pkg })
-                runCatching { svc.captureScreen(ctx) }
-            kotlinx.coroutines.delay(4000)
-        }
-    }
+            if (svc != null && BLOCKED.none { it in pkg })
+                runCatching { svc.readScreen(); svc.captureScreen(ctx) }
+        } else null
     try { return agentInner(ctx, base, key, model, history, onStep) }
-    finally { mirror.cancel() }
+    finally {
+        starter?.cancel()
+        Audit.add(ctx, "זמן כולל למשימה: ${fmtSec(System.currentTimeMillis() - t0)} שניות")
+    }
 }
 fun humanStatus(name: String, args: JSONObject): String = when (name) {
     "read_screen" -> "קורא את המסך…"
@@ -745,7 +814,8 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
         .put("stream", false).put("max_tokens", 700)
         .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
         .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
-    val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    val client = Http.client
+    val vt0 = System.currentTimeMillis()
     val req = Request.Builder().url(base.trimEnd('/') + "/chat/completions")
         .header("Authorization", "Bearer $key")
         .post(body.toString().toRequestBody("application/json".toMediaType())).build()
@@ -763,17 +833,38 @@ fun visionDescribe(ctx: Context, base: String, key: String, tree: String): Strin
                 }
             }
         }.getOrNull() ?: (null to true)
-        if (out.first != null || !out.second) return out.first
+        if (out.first != null || !out.second) {
+            Audit.add(ctx, "קריאת מודל (ראייה): ${fmtSec(System.currentTimeMillis() - vt0)} שניות")
+            return out.first
+        }
         if (attempt < 2) Thread.sleep(2000L * (attempt + 1) * (attempt + 1))
     }
+    Audit.add(ctx, "קריאת מודל (ראייה): ${fmtSec(System.currentTimeMillis() - vt0)} שניות (נכשל)")
     return null
+}
+// Keep only the newest screen tree in history; older trees (and their vision
+// analysis) collapse to a short placeholder before every LLM call.
+fun pruneOldTrees(messages: JSONArray) {
+    val treeIdx = mutableListOf<Int>()
+    for (i in 0 until messages.length()) {
+        val m = messages.optJSONObject(i) ?: continue
+        val c = m.optString("content")
+        if (c.contains("עץ מסך עדכני") || Regex("\\[\\d+\\] ").containsMatchIn(c)) treeIdx.add(i)
+    }
+    for (i in treeIdx.dropLast(1)) {
+        val m = messages.getJSONObject(i)
+        val c = m.optString("content")
+        val cut = listOf(c.indexOf("--- עץ מסך עדכני"), c.indexOf("[0] "))
+            .filter { it >= 0 }.minOrNull() ?: 0
+        m.put("content", c.substring(0, cut).trimEnd() + "\n[עץ מסך קודם הוסר כדי לחסוך זמן]")
+    }
 }
 suspend fun agentInner(ctx: Context, base: String, key: String, model: String, history: List<Msg>, onStep: (String) -> Unit): String {
     if (key.isBlank()) return "חסר מפתח API. היכנס להגדרות והדבק מפתח."
     val goal = history.lastOrNull { it.role == "user" }?.text ?: ""
-    if (looksLikeDeviceTask(goal)) {
+    if (looksLikeDeviceTask(goal) && !isSimpleOneStep(goal)) {
         onStep("מתכנן שלבים…")
-        val steps = planFor(base, key, model, goal)
+        val steps = planFor(ctx, base, key, model, goal)
         PlanState.start(goal, steps)
         Audit.add(ctx, "תוכנית: " + steps.joinToString(" ← ") { it.title })
         onStep("תוכנית:\n" + PlanState.render())
@@ -781,18 +872,18 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     val planBlock = if (PlanState.steps.isEmpty()) "" else
         " תוכנית הביצוע (בצע בסדר, שלב אחרי שלב): " +
         PlanState.steps.mapIndexed { i, st -> "${i}. ${st.title} (אימות: ${st.verify})" }.joinToString("; ") +
-        ". אחרי כל שלב קרא read_screen, השווה לראיית האימות, ורק אם היא באמת על המסך קרא mark_step עם index, status=done ו-evidence קצר. " +
+        ". אחרי כל שלב השווה את העץ העדכני שמצורף לתוצאת הפעולה לראיית האימות (קרא read_screen רק אם לא צורף עץ), ורק אם היא באמת על המסך קרא mark_step עם index, status=done ו-evidence קצר. " +
         "אם הראיה חסרה, תקן ונסה שוב — אל תעבור לשלב הבא ואל תסיים. אם שלב נכשל באמת קרא mark_step עם status=failed. " +
         "אסור לסיים בתשובה לפני שכל השלבים סומנו done או failed."
-    val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
+    val client = Http.client
     val messages = JSONArray()
     messages.put(JSONObject().put("role", "system").put("content",
         "אתה עוזר AI על טאבלט סמסונג (${Build.MANUFACTURER} ${Build.MODEL}, One UI, ממשק בעברית, לרוחב). ענה בעברית קצר וברור. כשצריך פעולה במכשיר השתמש בכלים. אל תמציא תוצאות כלים. " +
         "חשוב: לפני כל חיפוש, תרגם בעצמך שם אפליקציה בעברית לאפליקציית סמסונג המתאימה וקרא ישירות ל-launch_app עם השם המקורי; אל תבדוק קודם ב-list_apps ואל תסיק שאפליקציה לא מותקנת מרשימה חלקית. " +
         "מיפוי שמות: פתקים/הערות = Samsung Notes, יומן/לוח שנה = Calendar של סמסונג (לא יומן הביקורת של האפליקציה הזו), גלריה/תמונות = Gallery, מצלמה = Camera, הגדרות = Settings, קבצים/הקבצים שלי = My Files, שעון = Clock, מחשבון = Calculator, הודעות = Messages, טלפון = Phone, אנשי קשר = Contacts, דפדפן/אינטרנט = Samsung Internet או Chrome, חנות = Play Store, מפות = Maps, מייל = Gmail, יוטיוב = YouTube, וואטסאפ = WhatsApp. " +
-        "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, קרא מסך, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה. " +
-        "Samsung Notes: בפתק חדש שדה הכותרת נמצא למעלה ומסומן 'כותרת'. לחץ עליו תמיד לפי האינדקס שלו בעץ המסך (click_element על האלמנט שכתוב בו כותרת), לא לפי קואורדינטות, הקלד את הכותרת, קרא מסך וודא שהטקסט שהקלדת מופיע בשדה לפני שאתה ממשיך לגוף או לשמירה. " +
-        "צילומי מסך: אם המשתמש כיבה אותם בהגדרות תקבל רק עץ מסך — עבוד לפי אינדקסים ותוויות, זה מהיר יותר. אם הם פעילים תקבל גם ניתוח ראייה של צילום ממוספר (Set-of-Mark) שמוצלב עם העץ: המספר בתמונה הוא האינדקס בעץ. הצלב תמיד בין השניים לפני לחיצה, ואם הם לא מסכימים קרא מסך שוב במקום לנחש. " +
+        "אם ביקשו ליצור פתק/אירוע חדש: פתח את האפליקציה, השתמש בעץ שמצורף לתוצאת הפתיחה, לחץ על כפתור היצירה (+ / חדש), הקלד, שמור. אל תעצור אחרי הפתיחה. " +
+        "Samsung Notes: בפתק חדש שדה הכותרת נמצא למעלה ומסומן 'כותרת'. לחץ עליו תמיד לפי האינדקס שלו בעץ המסך (click_element על האלמנט שכתוב בו כותרת), לא לפי קואורדינטות, הקלד את הכותרת, וודא מהעץ המצורף לתוצאת ההקלדה שהטקסט שהקלדת מופיע בשדה לפני שאתה ממשיך לגוף או לשמירה. " +
+        "תוצאות פעולה (פתיחה/לחיצה/הקלדה/גלילה/חזרה/בית) כוללות כבר את עץ המסך העדכני — אל תקרא read_screen מיד אחריהן. קרא read_screen רק כשלא צורף עץ או כשהוא נראה לא עדכני. צילומי מסך לפי הגדרת המשתמש: עץ בלבד, ראייה חכמה בגיבוי כשהעץ דליל, או תמיד. כשמצורף ניתוח ראייה של צילום ממוספר (Set-of-Mark), המספר בתמונה הוא האינדקס בעץ — הצלב בין השניים לפני לחיצה, ואם הם לא מסכימים קרא מסך שוב במקום לנחש. " +
         "בכלל: העדף תמיד לחיצה לפי אינדקס של אלמנט מתויג בעץ על פני click_at בקואורדינטות; קואורדינטות רק למה שאין לו אלמנט בעץ. " +
         "הרבה פקדים לא נראים כמו כפתור — הם פשוט טקסט לחיץ או תווית. לפני שאתה מחפש כפתור בתמונה, חפש בעץ המסך לפי טקסט ו-contentDescription את המילה שאתה צריך (למשל כותרת, שמור, חדש, חיפוש) ולחץ על האינדקס שלה, גם אם היא לא נראית כמו כפתור." +
         AgentMemory.promptBlock(ctx) +
@@ -806,6 +897,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
     var retries = 0
     var finalChecks = 0
     repeat(28) {
+        pruneOldTrees(messages)
         val body = JSONObject().put("model", activeModel).put("messages", messages).put("stream", false)
         if (useReasoning) body.put("reasoning_effort", "low")
         if (useTools) { body.put("tools", JSONArray(TOOLS_JSON)); body.put("tool_choice", "auto") }
@@ -813,9 +905,11 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
             .header("Authorization", "Bearer $key")
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         val respText: String; val code: Int
+        val mt0 = System.currentTimeMillis()
         try {
             client.newCall(req).execute().use { r -> code = r.code; respText = r.body?.string() ?: "" }
         } catch (e: Exception) { return "שגיאת רשת: ${e.message}" }
+        Audit.add(ctx, "קריאת מודל ($activeModel): ${fmtSec(System.currentTimeMillis() - mt0)} שניות")
         if (code !in 200..299) {
             if (useReasoning && respText.contains("reasoning", true)) { useReasoning = false; return@repeat }
             if (useTools && respText.contains("tool", true)) { useTools = false; return@repeat }
@@ -858,7 +952,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                 messages.put(JSONObject().put("role", "user").put("content",
                     "בדיקת סיום מול הבקשה המקורית: \"$goal\". שלבים שעדיין לא אומתו: " +
                     missing.joinToString("; ") { it.title } +
-                    ". קרא read_screen עכשיו, השלם או תקן את החסר בפועל, וסמן כל שלב ב-mark_step עם ראיה מהמסך. אל תסיים לפני שכולם אומתו או סומנו כנכשלו."))
+                    ". בדוק את העץ העדכני האחרון (או קרא read_screen אם אין), השלם או תקן את החסר בפועל, וסמן כל שלב ב-mark_step עם ראיה מהמסך. אל תסיים לפני שכולם אומתו או סומנו כנכשלו."))
                 return@repeat
             }
             if (missing.isNotEmpty())

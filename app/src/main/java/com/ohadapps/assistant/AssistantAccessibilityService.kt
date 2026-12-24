@@ -12,9 +12,24 @@ class AssistantAccessibilityService : AccessibilityService() {
     companion object {
         var instance: AssistantAccessibilityService? = null
         var lastNodes: List<ScreenNode> = emptyList()
+        @Volatile var lastEventAt: Long = 0
     }
     override fun onServiceConnected() { instance = this }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            lastEventAt = System.currentTimeMillis()
+    }
+    // Wait until the screen stops changing (no content/window events for
+    // 300ms), capped at 1.2s instead of a blind fixed sleep.
+    suspend fun waitForStable() {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < 1200) {
+            kotlinx.coroutines.delay(50)
+            val now = System.currentTimeMillis()
+            if (now - start >= 300 && now - lastEventAt >= 300) break
+        }
+    }
     override fun onInterrupt() {}
     override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }
 
@@ -27,8 +42,13 @@ class AssistantAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim() ?: ""
             if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || node.isEditable) {
                 val r = Rect(); node.getBoundsInScreen(r)
-                out.add(ScreenNode(out.size, text, desc, node.className?.toString()?.substringAfterLast('.') ?: "",
-                    node.isClickable, node.isEditable, r))
+                // Filter noise: zero-size/offscreen nodes and exact duplicates
+                // contribute nothing to the decision.
+                val dup = out.any { it.text == text && it.desc == desc &&
+                    it.bounds.centerX() == r.centerX() && it.bounds.centerY() == r.centerY() }
+                if (r.width() > 0 && r.height() > 0 && !dup)
+                    out.add(ScreenNode(out.size, text, desc, node.className?.toString()?.substringAfterLast('.') ?: "",
+                        node.isClickable, node.isEditable, r))
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
