@@ -101,13 +101,28 @@ object SecureKey {
 
 object Gate {
     var pending by mutableStateOf<String?>(null)
+    // Remote approval hook: Telegram service sends inline אשר/דחה buttons.
+    @Volatile var onPending: ((desc: String, gateId: Long) -> Unit)? = null
+    private val state = ApprovalGateState()
     private var deferred: CompletableDeferred<Boolean>? = null
     suspend fun ask(desc: String): Boolean {
+        val id = state.begin()
         pending = desc
         val d = CompletableDeferred<Boolean>(); deferred = d
-        val r = d.await(); pending = null; return r
+        onPending?.invoke(desc, id)
+        // 2 minutes without an answer (tablet or Telegram) = auto-cancel.
+        val r = kotlinx.coroutines.withTimeoutOrNull(120_000) { d.await() } ?: false
+        state.clear(id)
+        if (state.currentId == 0L) pending = null
+        return r
     }
-    fun answer(ok: Boolean) { deferred?.complete(ok) }
+    // Idempotent: first answer wins, later ones are ignored.
+    fun answer(ok: Boolean, gateId: Long = state.currentId): Boolean {
+        if (!state.tryAnswer(gateId)) return false
+        pending = null
+        deferred?.complete(ok)
+        return true
+    }
 }
 
 object Audit {
@@ -208,10 +223,15 @@ fun App(ctx: Context) {
     var model by remember { mutableStateOf(prefs.getString("model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
     var visionModel by remember { mutableStateOf(prefs.getString("vision_model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: "") }
     var input by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
+    val busy = AgentRunner.busy
     val msgs = remember { mutableStateListOf<Msg>() }
     val scope = rememberCoroutineScope()
-    var job by remember { mutableStateOf<Job?>(null) }
+    var tgOpen by remember { mutableStateOf(false) }
+    var tgEnabled by remember { mutableStateOf(TelegramConfig.enabled(ctx)) }
+    var tgToken by remember { mutableStateOf("") }
+    var tgChatId by remember { mutableStateOf(
+        TelegramConfig.chatId(ctx).takeIf { it != 0L }?.toString() ?: "") }
+    var tgNote by remember { mutableStateOf("") }
     var manualOpen by remember { mutableStateOf(apiKey.isBlank()) }
     var noAsk by remember { mutableStateOf(prefs.getBoolean("no_ask", false)) }
     var visionModeSel by remember { mutableStateOf(visionMode(ctx)) }
@@ -395,6 +415,75 @@ fun App(ctx: Context) {
                     }
                 }
             }
+            Spacer(Modifier.height(12.dp))
+            Column(modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(28.dp))
+                    .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable { tgOpen = !tgOpen }) {
+                    Column(Modifier.weight(1f)) {
+                        Text("שליטה מרחוק (טלגרם)", style = MaterialTheme.typography.titleMedium)
+                        Text(if (tgEnabled) "פעיל — הבוט מאזין לפקודות מהאייפון"
+                             else "כבוי — שלט רחוק פרטי דרך בוט טלגרם",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text(if (tgOpen) "⌃" else "⌄", style = MaterialTheme.typography.titleMedium)
+                }
+                if (tgOpen) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()) {
+                        Text("הפעל האזנה", Modifier.weight(1f))
+                        Switch(checked = tgEnabled, onCheckedChange = { on ->
+                            tgEnabled = on
+                            TelegramConfig.save(ctx, on, tgChatId.toLongOrNull() ?: 0L,
+                                tgToken.ifBlank { null })
+                            if (on) RemoteControlService.start(ctx) else RemoteControlService.stop(ctx)
+                        })
+                    }
+                    OutlinedTextField(tgToken, { tgToken = it }, singleLine = true,
+                        shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text(if (TelegramConfig.hasToken(ctx))
+                            "Telegram Bot Token (שמור ומוסתר — הזן לשינוי)"
+                            else "Telegram Bot Token") })
+                    OutlinedTextField(tgChatId, { tgChatId = it.filter { c -> c.isDigit() || c == '-' } },
+                        singleLine = true, shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Allowed Chat ID (מספרי בלבד)") })
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        Button(shape = RoundedCornerShape(50), onClick = {
+                            TelegramConfig.save(ctx, tgEnabled,
+                                tgChatId.toLongOrNull() ?: 0L, tgToken.ifBlank { null })
+                            tgToken = ""
+                            if (tgEnabled) { RemoteControlService.stop(ctx); RemoteControlService.start(ctx) }
+                            tgNote = "נשמר ✓ הטוקן מוצפן ב־Keystore."
+                        }) { Text("שמור טלגרם") }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(shape = RoundedCornerShape(50), onClick = {
+                            val chat = tgChatId.toLongOrNull() ?: 0L
+                            val entered = tgToken.trim()
+                            tgNote = "שולח הודעת בדיקה…"
+                            scope.launch(Dispatchers.IO) {
+                                val token = entered.ifBlank { TelegramConfig.token(ctx) }
+                                val ok = token.isNotBlank() && chat != 0L &&
+                                    TelegramApi.sendMessage(token, chat,
+                                        "הודעת בדיקה מעוזר AI 🌿 החיבור עובד.")
+                                withContext(Dispatchers.Main) {
+                                    tgNote = if (ok) "הודעת הבדיקה נשלחה ✓ בדוק בטלגרם."
+                                        else "השליחה נכשלה — בדוק טוקן ו־Chat ID."
+                                }
+                            }
+                        }) { Text("שלח הודעת בדיקה") }
+                    }
+                    if (tgNote.isNotBlank()) Text(tgNote, style = MaterialTheme.typography.bodySmall)
+                    Text("רק ה־Chat ID הזה יכול לפקד; כל השאר מתעלמים מהם לגמרי. " +
+                        "כדי שההאזנה לא תיעצר ברקע, החרג את האפליקציה מאופטימיזציית סוללה " +
+                        "בהגדרות סמסונג (סוללה ← Unrestricted / ללא הגבלה).",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Spacer(Modifier.height(16.dp))
             var recipeEntries by remember { mutableStateOf(Recipes.load(ctx)) }
             Text("מתכונים מקומיים", style = MaterialTheme.typography.titleMedium)
@@ -496,7 +585,7 @@ fun App(ctx: Context) {
             }
             if (busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                OutlinedButton(onClick = { job?.cancel(); Gate.answer(false); busy = false }) { Text("עצור") }
+                OutlinedButton(onClick = { AgentRunner.stop() }) { Text("עצור") }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(input, { input = it }, label = { Text("הודעה") },
@@ -506,20 +595,14 @@ fun App(ctx: Context) {
                     shape = RoundedCornerShape(50),
                     contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
                     onClick = {
-                    val text = input.trim(); input = ""; msgs.add(Msg("user", text)); busy = true
-                    job = scope.launch {
-                        try {
-                            val history = msgs.toList()
-                            val reply = withContext(Dispatchers.IO) {
-                                agent(ctx, baseUrl, apiKey, model, history) { step ->
-                                    scope.launch { msgs.add(Msg("step", step)) }
-                                }
-                            }
-                            msgs.add(Msg("assistant", reply))
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            msgs.add(Msg("step", "הופסק על ידי המשתמש"))
-                        } finally { busy = false }
-                    }
+                    val text = input.trim(); input = ""; msgs.add(Msg("user", text))
+                    val started = AgentRunner.start(ctx, msgs.toList(),
+                        onStep = { step -> scope.launch { msgs.add(Msg("step", step)) } },
+                        onDone = { reply, cancelled -> scope.launch {
+                            msgs.add(if (cancelled) Msg("step", "הופסק על ידי המשתמש")
+                                     else Msg("assistant", reply))
+                        } })
+                    if (!started) msgs.add(Msg("step", "עסוק במשימה קודמת — עצור אותה קודם"))
                 }) { Text("שלח") }
             }
         }
@@ -855,6 +938,12 @@ fun validateBatch(names: List<String>): String? = when {
     else -> null
 }
 suspend fun executeTool(ctx: Context, name: String, args: JSONObject): String {
+    // Never click blind on a locked tablet (local or remote task alike).
+    if (name in listOf("click_element", "click_at", "type_text", "scroll", "press_back",
+            "press_home", "read_screen", "launch_app") && isDeviceLocked(ctx)) {
+        Audit.add(ctx, "נחסם: הטאבלט נעול")
+        return "הטאבלט נעול — פתח אותו קודם"
+    }
     val sensitive = name in listOf("click_element", "click_at", "type_text", "launch_app", "open_url", "youtube_search", "calendar_insert", "play_search")
     if (sensitive) {
         val desc = when (name) {
