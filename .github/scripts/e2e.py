@@ -35,13 +35,14 @@ def tap_text(label, nodes=None):
                 print("tap", label, n.get("bounds")); tap_node(n); return True
     print("NOT FOUND:", label); return False
 
-def tap_first_edit(nodes):
+def tap_first_edit(nodes, bottom=False):
     edits = [n for n in nodes if n.get("class") == "android.widget.EditText"]
     if not edits:
         print("no EditText found"); return False
-    # topmost field = API key in settings / message field in chat
+    # topmost field = API key in settings; bottom-most = message field in
+    # chat (the chats-room sidebar search sits above it since 0.9.0)
     edits.sort(key=lambda n: int(re.match(r"\[(\d+),(\d+)\]", n.get("bounds")).group(2)))
-    tap_node(edits[0]); return True
+    tap_node(edits[-1] if bottom else edits[0]); return True
 
 def type_text(s):
     adb("shell", "input", "text", s.replace(" ", "%s"))
@@ -88,7 +89,7 @@ if "שלח" not in texts(nodes):
     time.sleep(2)
 nodes = dump()
 print("chat texts:", texts(nodes)[:10])
-if not tap_first_edit(nodes): sys.exit(1)
+if not tap_first_edit(nodes, bottom=True): sys.exit(1)
 time.sleep(1)
 msg = "Use the list_apps tool with query set to the Hebrew word for settings, and tell me what you found."
 type_text(msg)

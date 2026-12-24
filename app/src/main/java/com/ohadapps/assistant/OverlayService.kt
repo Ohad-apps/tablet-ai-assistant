@@ -212,6 +212,31 @@ class OverlayService : Service() {
             setPadding(dp(20), dp(8), dp(20), dp(8))
             setOnClickListener { send() }
         }
+        val micBtn = Button(this).apply {
+            text = "🎤"; textSize = 15f
+            background = pillBg(0xFF465C4E.toInt(), 26)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { marginStart = dp(8) }
+            setOnClickListener {
+                when {
+                    !com.ohadapps.assistant.safety.FeatureFlags.voiceIn(this@OverlayService) ->
+                        setStatus("קול נכנס כבוי בהגדרות")
+                    !com.ohadapps.assistant.voice.SpeechInput.hasPermission(this@OverlayService) ->
+                        setStatus("אשר מיקרופון באפליקציה קודם")
+                    else -> {
+                        setStatus("מקשיב…")
+                        com.ohadapps.assistant.voice.SpeechInput.listen(
+                            this@OverlayService,
+                            onResult = { text ->
+                                handler.post { input.setText(text); send() }
+                            },
+                            onError = { err -> handler.post { setStatus(err) } })
+                    }
+                }
+            }
+        }
         val collapseBtn = Button(this).apply {
             text = "⌄"; setTextColor(lightText); textSize = 16f
             background = pillBg(0xFF465C4E.toInt(), 26)
@@ -229,6 +254,7 @@ class OverlayService : Service() {
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { marginStart = dp(8) }
             })
+            addView(micBtn)
             addView(collapseBtn.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -377,7 +403,7 @@ class OverlayService : Service() {
                     stopBtn.visibility = View.GONE
                     setStatus(if (cancelled) "הופסק" else "מוכן")
                 }
-            })
+            }, source = "island")
         if (!started) {
             busy = false
             sendBtn.isEnabled = true

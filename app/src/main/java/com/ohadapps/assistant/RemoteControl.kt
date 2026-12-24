@@ -83,11 +83,18 @@ object AgentRunner {
     @Synchronized
     fun start(ctx: Context, history: List<Msg>,
               onStep: (String) -> Unit = {},
-              onDone: (reply: String, cancelled: Boolean) -> Unit = { _, _ -> }): Boolean {
+              onDone: (reply: String, cancelled: Boolean) -> Unit = { _, _ -> },
+              source: String = "chat"): Boolean {
         if (busy) return false
         busy = true
         status = "חושב…"
         val appCtx = ctx.applicationContext
+        // Persist to the active Room conversation (chat / island / telegram
+        // all land in the same chats room and survive app close).
+        com.ohadapps.assistant.data.Store.syncActiveProjectPrefs(appCtx)
+        history.lastOrNull { it.role == "user" }?.let {
+            com.ohadapps.assistant.data.Store.appendToActive(appCtx, "user", it.text, source)
+        }
         val prefs = appCtx.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val key = runCatching { SecureKey.decrypt(prefs.getString("key", "") ?: "") }.getOrDefault("")
         val base = prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: ""
@@ -100,12 +107,17 @@ object AgentRunner {
                     onStep(step)
                 }
                 lastReply = reply
+                com.ohadapps.assistant.data.Store.appendToActive(appCtx, "assistant", reply, source)
+                com.ohadapps.assistant.voice.Tts.speak(appCtx, reply)
                 onDone(reply, false)
             } catch (e: CancellationException) {
+                com.ohadapps.assistant.data.Store.appendToActive(
+                    appCtx, "step", "הופסק על ידי המשתמש", source)
                 onDone("הופסק על ידי המשתמש", true)
             } catch (e: Exception) {
                 val msg = "שגיאה: ${sanitizeForLog(e.message ?: "", "")}"
                 lastReply = msg
+                com.ohadapps.assistant.data.Store.appendToActive(appCtx, "assistant", msg, source)
                 onDone(msg, false)
             } finally {
                 synchronized(this@AgentRunner) { busy = false; job = null }
@@ -118,6 +130,8 @@ object AgentRunner {
     fun stop() {
         job?.cancel()
         Gate.answer(false)
+        com.ohadapps.assistant.voice.Tts.stop()
+        com.ohadapps.assistant.voice.SpeechInput.cancel()
     }
 }
 
@@ -387,7 +401,7 @@ class RemoteControlService : Service() {
             onDone = { reply, cancelled ->
                 TelegramApi.sendMessage(token, chatId,
                     if (cancelled) "המשימה הופסקה ⏹" else reply)
-            })
+            }, source = "telegram")
         if (!started) {
             TelegramApi.sendMessage(token, chatId, "עסוק במשימה קודמת — שלח /stop לעצירה")
         } else {

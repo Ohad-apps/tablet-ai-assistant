@@ -47,6 +47,17 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.ohadapps.assistant.data.ConversationEntity
+import com.ohadapps.assistant.data.ProjectEntity
+import com.ohadapps.assistant.data.Store
+import com.ohadapps.assistant.llm.activeProjectPromptBlock
+import com.ohadapps.assistant.safety.FeatureFlags
+import com.ohadapps.assistant.ui.ChatSidebar
+import com.ohadapps.assistant.ui.ProjectDialog
+import com.ohadapps.assistant.voice.SpeechInput
+import com.ohadapps.assistant.voice.Tts
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -243,7 +254,80 @@ fun App(ctx: Context) {
     var compareSel by remember { mutableStateOf<Set<String>>(emptySet()) }
     var compareResults by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var modelsLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { Audit.load(ctx) }
+    // Chats room / projects (Room-backed, survive app close)
+    var conversations by remember { mutableStateOf<List<ConversationEntity>>(emptyList()) }
+    var projects by remember { mutableStateOf<List<ProjectEntity>>(emptyList()) }
+    var activeConvId by remember { mutableStateOf(0L) }
+    var selectedProjectId by remember { mutableStateOf<Long?>(null) }
+    var sidebarOpen by remember {
+        mutableStateOf(ctx.resources.configuration.screenWidthDp > 840) }
+    var projectDialogFor by remember { mutableStateOf<ProjectEntity?>(null) }
+    var projectDialogOpen by remember { mutableStateOf(false) }
+    var projectFiles by remember { mutableStateOf<List<com.ohadapps.assistant.data.FileRefEntity>>(emptyList()) }
+    // Feature flags
+    var flagsOpen by remember { mutableStateOf(false) }
+    var voiceIn by remember { mutableStateOf(FeatureFlags.voiceIn(ctx)) }
+    var ttsOn by remember { mutableStateOf(FeatureFlags.tts(ctx)) }
+    var autoModel by remember { mutableStateOf(FeatureFlags.autoModel(ctx)) }
+    var codeMode by remember { mutableStateOf(FeatureFlags.codeMode(ctx)) }
+    var listening by remember { mutableStateOf(false) }
+    var voiceNote by remember { mutableStateOf("") }
+
+    fun refreshChats() {
+        conversations = Store.conversations(ctx)
+        projects = Store.projects(ctx)
+        projectFiles = selectedProjectId?.takeIf { it > 0 }
+            ?.let { Store.projectFiles(ctx, it) } ?: emptyList()
+    }
+    fun loadConversation(id: Long) {
+        Store.setActiveConversation(ctx, id)
+        activeConvId = id
+        msgs.clear()
+        Store.messages(ctx, id).forEach { msgs.add(Msg(it.role, it.text)) }
+        refreshChats()
+    }
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        val pid = selectedProjectId?.takeIf { it > 0 }
+        if (uri != null && pid != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            var display = uri.lastPathSegment ?: "קובץ"
+            runCatching {
+                ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) display = c.getString(idx) ?: display
+                }
+            }
+            Store.addFileRef(ctx, pid, null, uri.toString(), display,
+                ctx.contentResolver.getType(uri) ?: "")
+            refreshChats()
+        }
+    }
+    fun startListening() {
+        listening = true; voiceNote = "מקשיב… דבר עברית"
+        SpeechInput.listen(ctx,
+            onResult = { text ->
+                scope.launch { listening = false; voiceNote = ""; input = text }
+            },
+            onError = { err ->
+                scope.launch { listening = false; voiceNote = err }
+            })
+    }
+    val micPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startListening()
+        else voiceNote = "בלי הרשאת מיקרופון אי אפשר להקליט"
+    }
+    LaunchedEffect(Unit) {
+        Audit.load(ctx)
+        val id = Store.ensureActiveConversation(ctx)
+        loadConversation(id)
+    }
+    // Refresh sidebar after a run finishes (title / order / telegram chats)
+    LaunchedEffect(busy) { if (!busy) refreshChats() }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
         // Dynamic-Island style header pill
@@ -355,6 +439,11 @@ fun App(ctx: Context) {
                                 val sel = compareSel.toList(); val vision = modelTarget == "vision"
                                 scope.launch(Dispatchers.IO) {
                                     val res = sel.associateWith { testModelSpeed(baseUrl, apiKey.trim(), it, vision) }
+                                    res.forEach { (id, r) ->
+                                        val ms = r.substringBefore("ms").trim().toLongOrNull() ?: 0L
+                                        Store.recordBenchmark(ctx, id,
+                                            if (vision) "vision" else "text", ms, r.contains("✓"))
+                                    }
                                     withContext(Dispatchers.Main) { compareResults = compareResults + res }
                                 }
                             }) { Text("השווה מהירות (${compareSel.size})") }
@@ -412,6 +501,62 @@ fun App(ctx: Context) {
                             Text(label, color = if (visionModeSel == mode) MaterialTheme.colorScheme.onPrimary
                                 else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Column(modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(28.dp))
+                    .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable { flagsOpen = !flagsOpen }) {
+                    Column(Modifier.weight(1f)) {
+                        Text("פיצ׳רים וקול", style = MaterialTheme.typography.titleMedium)
+                        Text("מתגי הפעלה: קול, הקראה, טלגרם, מודל אוטומטי, מצב קוד, צילומים, אישורים",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text(if (flagsOpen) "⌃" else "⌄", style = MaterialTheme.typography.titleMedium)
+                }
+                if (flagsOpen) {
+                    @Composable
+                    fun FlagRow(title: String, sub: String, checked: Boolean,
+                                onChange: (Boolean) -> Unit) {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(title, style = MaterialTheme.typography.bodyLarge)
+                                Text(sub, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(checked = checked, onCheckedChange = onChange)
+                        }
+                    }
+                    FlagRow("קול נכנס 🎤", "מיקרופון בצ׳אט ובאי הצף (עברית he-IL)", voiceIn) {
+                        voiceIn = it; FeatureFlags.set(ctx, FeatureFlags.VOICE_IN, it)
+                        if (!it) { SpeechInput.cancel(); listening = false }
+                    }
+                    FlagRow("הקראת תשובות 🔊", "הקראה בעברית של תשובות העוזר; עצור עוצר גם הקראה", ttsOn) {
+                        ttsOn = it; FeatureFlags.set(ctx, FeatureFlags.TTS, it)
+                        if (!it) Tts.stop()
+                    }
+                    FlagRow("טלגרם", "שליטה מרחוק מהאייפון (פרטים במקטע טלגרם למטה)", tgEnabled) { on ->
+                        tgEnabled = on
+                        TelegramConfig.save(ctx, on, tgChatId.toLongOrNull() ?: 0L,
+                            tgToken.ifBlank { null })
+                        if (on) RemoteControlService.start(ctx) else RemoteControlService.stop(ctx)
+                    }
+                    FlagRow("בחירת מודל אוטומטית", "מתג שמור — יחובר בשלב הבא", autoModel) {
+                        autoModel = it; FeatureFlags.set(ctx, FeatureFlags.AUTO_MODEL, it)
+                    }
+                    FlagRow("מצב קוד", "מתג שמור — יחובר בשלב הבא", codeMode) {
+                        codeMode = it; FeatureFlags.set(ctx, FeatureFlags.CODE_MODE, it)
+                    }
+                    FlagRow("צילומי מסך", "כבוי = עץ מהיר בלבד; דלוק = ראייה חכמה (פירוט למעלה)",
+                        visionModeSel != "tree") { on ->
+                        visionModeSel = if (on) "smart" else "tree"
+                        prefs.edit().putString("vision_mode", visionModeSel).apply()
+                    }
+                    FlagRow("אל תשאל אותי", "בלי בקשות אישור — חסימת בנקים נשארת תמיד", noAsk) {
+                        noAsk = it; prefs.edit().putBoolean("no_ask", it).apply()
                     }
                 }
             }
@@ -539,6 +684,56 @@ fun App(ctx: Context) {
             Spacer(Modifier.height(64.dp))
             }
         } else {
+          BoxWithConstraints(Modifier.weight(1f)) {
+            val wide = maxWidth > 840.dp
+            Row(Modifier.fillMaxSize()) {
+            if (sidebarOpen && (wide || true)) {
+                ChatSidebar(
+                    conversations = conversations,
+                    projects = projects,
+                    activeConversationId = activeConvId,
+                    selectedProjectId = selectedProjectId,
+                    projectFiles = projectFiles,
+                    onSelectProject = { selectedProjectId = it; refreshChats() },
+                    onNewConversation = {
+                        val pid = selectedProjectId?.takeIf { it > 0 }
+                        val id = Store.newConversation(ctx, pid)
+                        loadConversation(id)
+                        if (!wide) sidebarOpen = false
+                    },
+                    onOpenConversation = { c ->
+                        loadConversation(c.id)
+                        if (!wide) sidebarOpen = false
+                    },
+                    onDeleteConversation = { c ->
+                        Store.deleteConversation(ctx, c.id)
+                        loadConversation(Store.ensureActiveConversation(ctx))
+                    },
+                    onNewProject = { projectDialogFor = null; projectDialogOpen = true },
+                    onEditProject = { p -> projectDialogFor = p; projectDialogOpen = true },
+                    onAttachFile = { filePicker.launch(arrayOf("*/*")) },
+                    onDeleteFile = { f -> Store.deleteFileRef(ctx, f.id); refreshChats() },
+                    modifier = Modifier.width(if (wide) 320.dp else 280.dp)
+                        .padding(end = 14.dp))
+            }
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(shape = RoundedCornerShape(50),
+                    onClick = { sidebarOpen = !sidebarOpen; refreshChats() }) {
+                    Text(if (sidebarOpen) "הסתר שיחות" else "☰ שיחות")
+                }
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(conversations.firstOrNull { it.id == activeConvId }?.title
+                        ?: "שיחה", style = MaterialTheme.typography.titleMedium)
+                    projects.firstOrNull { p ->
+                        p.id == conversations.firstOrNull { it.id == activeConvId }?.projectId
+                    }?.let { Text("📁 " + it.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             if (apiKey.isBlank()) {
                 Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
@@ -587,9 +782,30 @@ fun App(ctx: Context) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { AgentRunner.stop() }) { Text("עצור") }
             }
+            if (voiceNote.isNotBlank())
+                Text(voiceNote, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(input, { input = it }, label = { Text("הודעה") },
                     shape = RoundedCornerShape(50), modifier = Modifier.weight(1f))
+                if (voiceIn) {
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(shape = RoundedCornerShape(50),
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        onClick = {
+                            if (listening) {
+                                SpeechInput.cancel(); listening = false; voiceNote = ""
+                            } else if (SpeechInput.hasPermission(ctx)) startListening()
+                            else micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+                        }) { Text(if (listening) "⏹ מקשיב" else "🎤") }
+                }
+                if (ttsOn) {
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                        onClick = { Tts.stop() }) { Text("🔇") }
+                }
                 Spacer(Modifier.width(8.dp))
                 Button(enabled = !busy && input.isNotBlank(),
                     shape = RoundedCornerShape(50),
@@ -603,8 +819,35 @@ fun App(ctx: Context) {
                                      else Msg("assistant", reply))
                         } })
                     if (!started) msgs.add(Msg("step", "עסוק במשימה קודמת — עצור אותה קודם"))
+                    else refreshChats()
                 }) { Text("שלח") }
             }
+            } // chat column
+            } // row
+          } // BoxWithConstraints
+        }
+        if (projectDialogOpen) {
+            ProjectDialog(
+                existing = projectDialogFor,
+                onDismiss = { projectDialogOpen = false },
+                onSave = { name, instructions ->
+                    val existing = projectDialogFor
+                    if (existing == null) {
+                        val id = Store.createProject(ctx, name, instructions)
+                        selectedProjectId = id
+                    } else {
+                        Store.updateProject(ctx, existing.copy(
+                            name = name, instructions = instructions))
+                    }
+                    projectDialogOpen = false
+                    refreshChats()
+                },
+                onDelete = projectDialogFor?.let { p -> {
+                    Store.deleteProject(ctx, p.id)
+                    if (selectedProjectId == p.id) selectedProjectId = null
+                    projectDialogOpen = false
+                    refreshChats()
+                } })
         }
     }
 }
@@ -1298,6 +1541,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         "בכלל: העדף תמיד לחיצה לפי אינדקס של אלמנט מתויג בעץ על פני click_at בקואורדינטות; קואורדינטות רק למה שאין לו אלמנט בעץ. " +
         "הרבה פקדים לא נראים כמו כפתור — הם פשוט טקסט לחיץ או תווית. לפני שאתה מחפש כפתור בתמונה, חפש בעץ המסך לפי טקסט ו-contentDescription את המילה שאתה צריך (למשל כותרת, שמור, חדש, חיפוש) ולחץ על האינדקס שלה, גם אם היא לא נראית כמו כפתור." +
         AgentMemory.promptBlock(ctx) +
+        activeProjectPromptBlock(ctx) +
         planBlock + recipeNote +
         " כשכמה צעדים הבאים כבר ידועים מהעץ, שלח אותם ב-batch_actions אחד (2-5) במקום קריאה לכל צעד. לחיפוש יוטיוב/חנות ולאירוע יומן העדף את קיצורי ה-Intent. " +
         " כשתהליך הצליח או למדת העדפה של המשתמש, שמור זאת בכלי remember במשפט קצר. לעולם אל תשמור סיסמאות, מפתחות, קודים או פרטי בנק."))
