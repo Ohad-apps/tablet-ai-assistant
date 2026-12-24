@@ -32,6 +32,19 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import android.net.Uri
+import com.ohadapps.assistant.data.FileRefEntity
+import com.ohadapps.assistant.data.Store
+import com.ohadapps.assistant.files.AttachmentKind
+import com.ohadapps.assistant.files.attachmentContextBlock
+import com.ohadapps.assistant.files.attachmentKind
+import com.ohadapps.assistant.files.readUriBytes
+import com.ohadapps.assistant.files.readUriText
+import com.ohadapps.assistant.files.safeFileName
+import com.ohadapps.assistant.files.writeIncomingTelegramFile
+import com.ohadapps.assistant.llm.ModelRole
+import com.ohadapps.assistant.llm.manualModelFor
+import com.ohadapps.assistant.safety.FeatureFlags
 
 // ---------- Pure helpers (unit-tested) ----------
 
@@ -207,6 +220,59 @@ object TelegramApi {
         post(token, "answerCallbackQuery",
             JSONObject().put("callback_query_id", callbackId).put("text", text))
 
+    fun sendDocument(token: String, chatId: Long, fileName: String,
+                     mimeType: String, bytes: ByteArray): Boolean = runCatching {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chatId.toString())
+            .addFormDataPart("document", safeFileName(fileName),
+                bytes.toRequestBody(
+                    mimeType.ifBlank { "application/octet-stream" }.toMediaType()))
+            .build()
+        val req = Request.Builder().url(url(token, "sendDocument")).post(body).build()
+        client.newCall(req).execute().use { r -> r.body?.string(); r.code in 200..299 }
+    }.getOrDefault(false)
+
+    // file_id -> server file_path (then downloadFile). Null on any failure.
+    fun getFilePath(token: String, fileId: String): String? = runCatching {
+        val req = Request.Builder()
+            .url(url(token, "getFile") + "?file_id=" +
+                java.net.URLEncoder.encode(fileId, "UTF-8"))
+            .get().build()
+        client.newCall(req).execute().use { r ->
+            if (r.code !in 200..299) null
+            else JSONObject(r.body?.string() ?: "")
+                .optJSONObject("result")?.optString("file_path")?.ifBlank { null }
+        }
+    }.getOrNull()
+
+    // Bounded download: aborts (null) past maxBytes, never streams unbounded.
+    fun downloadFile(token: String, filePath: String, maxBytes: Long): ByteArray? =
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.telegram.org/file/bot$token/$filePath").get().build()
+            client.newCall(req).execute().use { r ->
+                if (r.code !in 200..299) return@use null
+                val input = r.body?.byteStream() ?: return@use null
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > maxBytes) return@use null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }.getOrNull()
+
+    fun setMyCommands(token: String): Boolean {
+        val commands = JSONArray()
+        TELEGRAM_COMMANDS.forEach { (cmd, desc) ->
+            commands.put(JSONObject().put("command", cmd).put("description", desc))
+        }
+        return post(token, "setMyCommands", JSONObject().put("commands", commands))
+    }
+
     fun sendPhoto(token: String, chatId: Long, jpeg: ByteArray): Boolean = runCatching {
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("chat_id", chatId.toString())
@@ -216,6 +282,47 @@ object TelegramApi {
         val req = Request.Builder().url(url(token, "sendPhoto")).post(body).build()
         client.newCall(req).execute().use { r -> r.body?.string(); r.code in 200..299 }
     }.getOrDefault(false)
+}
+
+// Register the Hebrew command menu. No-op when Telegram is off / no token —
+// a disabled feature flag means no listening and no sending, period.
+// Blocking network: call on IO.
+fun registerTelegramCommands(ctx: Context): Boolean {
+    if (!TelegramConfig.enabled(ctx)) return false
+    val token = TelegramConfig.token(ctx)
+    if (token.isBlank()) return false
+    val ok = TelegramApi.setMyCommands(token)
+    Audit.add(ctx, "טלגרם: רישום פקודות (setMyCommands) " + if (ok) "הצליח ✓" else "נכשל")
+    return ok
+}
+
+// Tablet -> iPhone: send one pinned/attached file as a Telegram document.
+// Returns a Hebrew result line for the chat card / Telegram reply.
+// Blocking: call on IO. Respects the feature flag and size cap.
+fun sendFileRefToTelegram(ctx: Context, ref: FileRefEntity): String {
+    if (!TelegramConfig.enabled(ctx))
+        return "טלגרם כבוי בהגדרות — לא שולח."
+    val token = TelegramConfig.token(ctx)
+    val chat = TelegramConfig.chatId(ctx)
+    if (token.isBlank() || chat == 0L)
+        return "חסר טוקן בוט או Chat ID בהגדרות טלגרם — לא שולח."
+    val bytes = readUriBytes(ctx, Uri.parse(ref.uri),
+        (MAX_TG_UPLOAD_BYTES + 1).toInt())
+        ?: return "אי אפשר לקרוא את ${ref.displayName} (אולי גדול מ־50MB או שההרשאה פגה)."
+    uploadRejection(bytes.size.toLong())?.let { return it }
+    val ok = TelegramApi.sendDocument(token, chat, ref.displayName, ref.mimeType, bytes)
+    Audit.add(ctx, "טלגרם: שליחת קובץ ${ref.displayName} (${bytes.size} בתים) " +
+        if (ok) "הצליחה ✓" else "נכשלה")
+    return if (ok) "נשלח לטלגרם ✓ ${ref.displayName}"
+           else "שליחת ${ref.displayName} לטלגרם נכשלה — בדוק חיבור וטוקן."
+}
+
+// Provider base+key from settings (key decrypted from Keystore, never logged).
+fun providerConfig(ctx: Context): Pair<String, String> {
+    val prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    val key = runCatching {
+        SecureKey.decrypt(prefs.getString("key", "") ?: "") }.getOrDefault("")
+    return (prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: "") to key
 }
 
 // ---------- Foreground service: long-polling listener ----------
@@ -238,6 +345,7 @@ class RemoteControlService : Service() {
                 scope.launch { TelegramApi.sendApproval(token, chat, desc, gateId) }
             }
         }
+        scope.launch { registerTelegramCommands(this@RemoteControlService) }
         pollJob = scope.launch { pollLoop() }
         Audit.add(this, "שליטה מרחוק (טלגרם): שירות הופעל")
     }
@@ -316,34 +424,312 @@ class RemoteControlService : Service() {
             val chatId = cb.optJSONObject("message")?.optJSONObject("chat")?.optLong("id", 0L) ?: 0L
             if (!isAllowedChat(allowedChat, chatId)) return // total silence
             val parts = cb.optString("data").split(":")
-            if (parts.size == 3 && parts[0] == "gate") {
-                val gateId = parts[1].toLongOrNull() ?: return
-                val ok = parts[2] == "1"
-                val closed = Gate.answer(ok, gateId)
-                TelegramApi.answerCallback(token, cb.optString("id"),
-                    if (closed) (if (ok) "אושר ✓" else "נדחה ✗") else "כבר טופל")
-                if (closed) Audit.add(this, "אישור מרחוק מטלגרם: ${if (ok) "אושר" else "נדחה"}")
+            when {
+                parts.size == 3 && parts[0] == "gate" -> {
+                    val gateId = parts[1].toLongOrNull() ?: return
+                    val ok = parts[2] == "1"
+                    val closed = Gate.answer(ok, gateId)
+                    TelegramApi.answerCallback(token, cb.optString("id"),
+                        if (closed) (if (ok) "אושר ✓" else "נדחה ✗") else "כבר טופל")
+                    if (closed) Audit.add(this, "אישור מרחוק מטלגרם: ${if (ok) "אושר" else "נדחה"}")
+                }
+                parts.size == 2 && parts[0] == "proj" -> {
+                    val pid = parts[1].toLongOrNull() ?: return
+                    TelegramApi.answerCallback(token, cb.optString("id"), "עובר פרויקט…")
+                    scope.launch { selectProject(token, chatId, pid) }
+                }
+                parts.size == 2 && parts[0] == "file" -> {
+                    val fid = parts[1].toLongOrNull() ?: return
+                    TelegramApi.answerCallback(token, cb.optString("id"), "שולח קובץ…")
+                    scope.launch { sendFileById(token, chatId, fid) }
+                }
             }
             return
         }
         val msg = upd.optJSONObject("message") ?: return
         val chatId = msg.optJSONObject("chat")?.optLong("id", 0L) ?: 0L
         if (!isAllowedChat(allowedChat, chatId)) return // total silence, no content logged
+        // Voice notes: honest refusal, audio is never forwarded anywhere.
+        if (msg.has("voice") || msg.has("audio")) {
+            TelegramApi.sendMessage(token, chatId, VOICE_UNSUPPORTED_TEXT)
+            return
+        }
+        // Incoming document / photo from the one allowed chat only.
+        val document = msg.optJSONObject("document")
+        val photos = msg.optJSONArray("photo")
+        if (document != null || (photos != null && photos.length() > 0)) {
+            scope.launch { handleIncomingFile(token, chatId, msg, document, photos) }
+            return
+        }
         val text = msg.optString("text").trim()
         if (text.isBlank()) return
-        val command = text.substringBefore(" ").substringBefore("@").lowercase()
-        when {
-            command == "/stop" -> {
+        val parsed = parseTelegramCommand(text)
+        if (parsed == null) {
+            // "תשלח לי את הקובץ X" — handled locally, no model round-trip.
+            val wanted = parseSendFileRequest(text)
+            if (wanted != null) scope.launch { sendFileByName(token, chatId, wanted) }
+            else startRemoteTask(token, chatId, text)
+            return
+        }
+        val (command, args) = parsed
+        when (command) {
+            "stop" -> {
                 AgentRunner.stop()
                 TelegramApi.sendMessage(token, chatId, "עוצר את המשימה ⏹")
             }
-            command == "/status" -> TelegramApi.sendMessage(token, chatId, statusText())
-            command == "/screen" -> scope.launch { sendScreen(token, chatId) }
-            command == "/start" || command == "/help" -> TelegramApi.sendMessage(token, chatId,
-                "עוזר AI מחובר 🌿\nשלח בקשה בעברית חופשית, או:\n/status — מצב\n/screen — צילום מסך\n/stop — עצירת משימה")
-            command.startsWith("/") ->
-                TelegramApi.sendMessage(token, chatId, "פקודה לא מוכרת. נסה /status, /screen, /stop או בקשה חופשית.")
-            else -> startRemoteTask(token, chatId, text)
+            "status" -> TelegramApi.sendMessage(token, chatId, statusText())
+            "screen" -> scope.launch { sendScreen(token, chatId) }
+            "start", "help" -> TelegramApi.sendMessage(token, chatId, telegramHelpText())
+            "files" -> scope.launch { sendFilesList(token, chatId) }
+            "projects" -> scope.launch { handleProjects(token, chatId, args) }
+            "newchat" -> scope.launch { handleNewChat(token, chatId) }
+            "models" -> TelegramApi.sendMessage(token, chatId, modelsText())
+            "auto" -> TelegramApi.sendMessage(token, chatId, handleAuto(args))
+            else -> TelegramApi.sendMessage(token, chatId,
+                "פקודה לא מוכרת. שלח /help לרשימה, או בקשה חופשית בעברית.")
+        }
+    }
+
+    // ---- Stage 6 commands ----
+
+    private fun activeFiles(): List<FileRefEntity> {
+        val convId = Store.ensureActiveConversation(this, "telegram")
+        val pid = Store.activeProjectId(this)
+        val all = Store.conversationFiles(this, convId) +
+            if (pid > 0) Store.projectFiles(this, pid) else emptyList()
+        return all.distinctBy { it.id }
+    }
+
+    private fun sendFilesList(token: String, chatId: Long) {
+        val files = activeFiles()
+        if (files.isEmpty()) {
+            TelegramApi.sendMessage(token, chatId,
+                "אין קבצים בשיחה/בפרויקט הפעיל. צרף קובץ בטאבלט (📎) או שלח לי קובץ לכאן.")
+            return
+        }
+        val rows = JSONArray()
+        files.take(20).forEach { f ->
+            rows.put(JSONArray().put(JSONObject()
+                .put("text", "📎 ${f.displayName.take(40)}")
+                .put("callback_data", "file:${f.id}")))
+        }
+        val markup = JSONObject().put("inline_keyboard", rows)
+        TelegramApi.sendMessage(token, chatId,
+            "קבצי השיחה והפרויקט (${files.size}) — לחיצה שולחת אלייך:", markup)
+    }
+
+    private fun sendFileById(token: String, chatId: Long, fileId: Long) {
+        val ref = Store.allFileRefs(this).firstOrNull { it.id == fileId }
+        if (ref == null) {
+            TelegramApi.sendMessage(token, chatId, "הקובץ כבר לא קיים. שלח /files לרשימה עדכנית.")
+            return
+        }
+        TelegramApi.sendMessage(token, chatId, sendFileRefToTelegram(this, ref))
+    }
+
+    private fun sendFileByName(token: String, chatId: Long, wanted: String) {
+        val refs = activeFiles().ifEmpty { Store.allFileRefs(this) }
+        val ref = refs.firstOrNull { it.displayName.equals(wanted, ignoreCase = true) }
+            ?: refs.firstOrNull { it.displayName.contains(wanted, ignoreCase = true) }
+        if (ref == null) {
+            TelegramApi.sendMessage(token, chatId,
+                "לא מצאתי קובץ בשם \"$wanted\" בשיחה/בפרויקט. שלח /files לרשימה.")
+            return
+        }
+        TelegramApi.sendMessage(token, chatId, sendFileRefToTelegram(this, ref))
+    }
+
+    private fun handleProjects(token: String, chatId: Long, args: String) {
+        val projects = Store.projects(this)
+        if (projects.isEmpty()) {
+            TelegramApi.sendMessage(token, chatId,
+                "אין עדיין פרויקטים. צור פרויקט בטאבלט (סרגל השיחות ← פרויקט חדש).")
+            return
+        }
+        if (args.isNotBlank()) {
+            when (val idx = findProjectIndex(projects.map { it.name }, args)) {
+                -1 -> TelegramApi.sendMessage(token, chatId,
+                    "לא מצאתי פרויקט בשם \"$args\". שלח /projects לרשימה.")
+                -2 -> TelegramApi.sendMessage(token, chatId,
+                    "יש כמה פרויקטים שמתאימים ל\"$args\" — כתוב שם מדויק יותר או בחר מהרשימה: /projects")
+                else -> selectProject(token, chatId, projects[idx].id)
+            }
+            return
+        }
+        val activePid = Store.activeProjectId(this)
+        val rows = JSONArray()
+        projects.take(20).forEach { p ->
+            rows.put(JSONArray().put(JSONObject()
+                .put("text", (if (p.id == activePid) "✓ " else "📁 ") + p.name.take(40))
+                .put("callback_data", "proj:${p.id}")))
+        }
+        TelegramApi.sendMessage(token, chatId, "בחר פרויקט פעיל:",
+            JSONObject().put("inline_keyboard", rows))
+    }
+
+    // The active project follows the active conversation: open its newest
+    // conversation, or start one inside it. Subsequent tasks/files land there.
+    private fun selectProject(token: String, chatId: Long, projectId: Long) {
+        val project = Store.projects(this).firstOrNull { it.id == projectId }
+        if (project == null) {
+            TelegramApi.sendMessage(token, chatId, "הפרויקט כבר לא קיים. שלח /projects.")
+            return
+        }
+        val existing = Store.conversations(this).firstOrNull { it.projectId == projectId }
+        if (existing != null) Store.setActiveConversation(this, existing.id)
+        else Store.newConversation(this, projectId, "telegram")
+        Audit.add(this, "טלגרם: פרויקט פעיל הוחלף ל־${project.name}")
+        TelegramApi.sendMessage(token, chatId,
+            "הפרויקט הפעיל עכשיו: 📁 ${project.name}\n" +
+            "בקשות וקבצים ייכנסו לשיחה שלו. /newchat לשיחה חדשה בו.")
+    }
+
+    private fun handleNewChat(token: String, chatId: Long) {
+        val pid = Store.activeProjectId(this).takeIf { it > 0 }
+        Store.newConversation(this, pid, "telegram")
+        val projectName = pid?.let { id ->
+            Store.projects(this).firstOrNull { it.id == id }?.name }
+        Audit.add(this, "טלגרם: שיחה חדשה" +
+            (projectName?.let { " בפרויקט $it" } ?: ""))
+        TelegramApi.sendMessage(token, chatId,
+            "שיחה חדשה נפתחה 🌿" +
+            (projectName?.let { " בפרויקט 📁 $it" } ?: "") +
+            "\nשלח בקשה בעברית חופשית.")
+    }
+
+    private fun modelsText(): String = modelsStatusText(
+        auto = FeatureFlags.autoModel(this),
+        codeMode = FeatureFlags.codeMode(this),
+        roles = ModelRole.values().map { it.label to manualModelFor(this, it) })
+
+    private fun handleAuto(args: String): String {
+        val want = when (args.trim().lowercase()) {
+            "on", "דלוק", "הפעל", "כן", "1" -> true
+            "off", "כבוי", "כבה", "לא", "0" -> false
+            "" -> !FeatureFlags.autoModel(this) // bare /auto toggles
+            else -> return "שימוש: /auto on להפעלה, /auto off לכיבוי, /auto לבד להחלפה."
+        }
+        FeatureFlags.set(this, FeatureFlags.AUTO_MODEL, want)
+        Audit.add(this, "טלגרם: בחירת מודל אוטומטית " + if (want) "הופעלה" else "כובתה")
+        return if (want)
+            "בחירת מודל אוטומטית הופעלה ✓\nהמודל ייבחר לפי מדידות במכשיר, וכל בחירה/מעבר יוכרזו. /models למצב."
+        else
+            "בחירת מודל אוטומטית כובתה ✓\nנשאר עם המודל הידני לכל תפקיד, כשלון עוצר ומדווח. /models למצב."
+    }
+
+    // ---- Stage 6: incoming files (iPhone -> tablet), allowed chat only ----
+    // Saved to app-private storage, pinned as FileRef to the active
+    // conversation/project, never executed. Text is read into context,
+    // images go to the vision model with the caption as the question,
+    // PDF is pinned only with an honest no-extraction note.
+    private fun handleIncomingFile(token: String, chatId: Long, msg: JSONObject,
+                                   document: JSONObject?, photos: JSONArray?) {
+        val caption = msg.optString("caption").trim()
+        val fileId: String
+        val rawName: String
+        val mime: String
+        val declaredSize: Long
+        if (document != null) {
+            fileId = document.optString("file_id")
+            rawName = document.optString("file_name").ifBlank { "קובץ" }
+            mime = document.optString("mime_type")
+            declaredSize = document.optLong("file_size", 0L)
+        } else {
+            val sizes = (0 until (photos?.length() ?: 0)).mapNotNull { i ->
+                photos?.optJSONObject(i)?.let {
+                    Triple(it.optInt("width"), it.optInt("height"),
+                        it.optLong("file_size", 0L)) }
+            }
+            val idx = largestPhotoIndex(sizes)
+            val photo = if (idx >= 0) photos?.optJSONObject(idx) else null
+            if (photo == null) {
+                TelegramApi.sendMessage(token, chatId, "לא הצלחתי לקרוא את התמונה.")
+                return
+            }
+            fileId = photo.optString("file_id")
+            rawName = "telegram-photo-${System.currentTimeMillis() / 1000}.jpg"
+            mime = "image/jpeg"
+            declaredSize = photo.optLong("file_size", 0L)
+        }
+        incomingFileRejection(rawName, declaredSize)?.let {
+            TelegramApi.sendMessage(token, chatId, it)
+            return
+        }
+        if (fileId.isBlank()) {
+            TelegramApi.sendMessage(token, chatId, "הקובץ הגיע בלי מזהה — נסה לשלוח שוב.")
+            return
+        }
+        TelegramApi.sendMessage(token, chatId, "מקבל קובץ… 📎")
+        val path = TelegramApi.getFilePath(token, fileId)
+        val bytes = path?.let {
+            TelegramApi.downloadFile(token, it, MAX_TG_DOWNLOAD_BYTES) }
+        if (bytes == null) {
+            TelegramApi.sendMessage(token, chatId,
+                "הורדת הקובץ נכשלה (אולי גדול מ־20MB או בעיית רשת).")
+            return
+        }
+        incomingFileRejection(rawName, bytes.size.toLong())?.let {
+            TelegramApi.sendMessage(token, chatId, it)
+            return
+        }
+        val saved = runCatching {
+            writeIncomingTelegramFile(this, rawName, bytes) }.getOrNull()
+        if (saved == null) {
+            TelegramApi.sendMessage(token, chatId, "שמירת הקובץ בטאבלט נכשלה.")
+            return
+        }
+        val convId = Store.ensureActiveConversation(this, "telegram")
+        val pid = Store.activeProjectId(this).takeIf { it > 0 }
+        Store.addFileRef(this, pid, convId, Uri.fromFile(saved).toString(),
+            saved.name, mime)
+        val kind = attachmentKind(mime, saved.name)
+        Audit.add(this, "טלגרם: התקבל קובץ ${saved.name} (${bytes.size} בתים, $kind)")
+        when (kind) {
+            AttachmentKind.PDF -> {
+                Store.appendToActive(this, "user",
+                    (caption.ifBlank { "קובץ מהטלגרם" }) +
+                    attachmentContextBlock(saved.name, kind, null), "telegram")
+                TelegramApi.sendMessage(token, chatId,
+                    "📎 ${saved.name} נשמר והוצמד לשיחה/לפרויקט.\n" +
+                    "אין באפליקציה חילוץ טקסט מ־PDF, אז התוכן לא נקרא — " +
+                    "אפשר לפתוח אותו מהכרטיס בצ׳אט בטאבלט.")
+            }
+            AttachmentKind.OTHER -> {
+                Store.appendToActive(this, "user",
+                    (caption.ifBlank { "קובץ מהטלגרם" }) +
+                    attachmentContextBlock(saved.name, kind, null), "telegram")
+                TelegramApi.sendMessage(token, chatId,
+                    "📎 ${saved.name} נשמר והוצמד לשיחה/לפרויקט. " +
+                    "סוג הקובץ לא נקרא כטקסט.")
+            }
+            AttachmentKind.IMAGE -> {
+                if (isDeviceLocked(this)) {
+                    TelegramApi.sendMessage(token, chatId,
+                        "📎 ${saved.name} נשמר והוצמד. הטאבלט נעול — " +
+                        "הניתוח יחכה שתפתח אותו ותשאל בצ׳אט.")
+                    return
+                }
+                val (base, key) = providerConfig(this)
+                val analysis = analyzeAttachedImage(this, base, key,
+                    Uri.fromFile(saved), mime,
+                    caption.ifBlank { "תאר את התמונה בעברית בקצרה." })
+                Store.appendToActive(this, "user",
+                    (caption.ifBlank { "מה יש בתמונה?" }) +
+                    attachmentContextBlock(saved.name, kind, analysis), "telegram")
+                if (analysis != null)
+                    Store.appendToActive(this, "assistant", analysis, "telegram")
+                TelegramApi.sendMessage(token, chatId,
+                    "📎 ${saved.name} נשמר והוצמד.\n" +
+                    (analysis ?: "ניתוח התמונה לא זמין כרגע (מודל ראייה/מפתח) — התמונה שמורה בצ׳אט."))
+            }
+            AttachmentKind.TEXT -> {
+                val text = readUriText(this, Uri.fromFile(saved))
+                val prompt = caption.ifBlank { "מה יש בקובץ המצורף? סכם בעברית." } +
+                    attachmentContextBlock(saved.name, kind, text)
+                TelegramApi.sendMessage(token, chatId,
+                    "📎 ${saved.name} נשמר והוצמד לשיחה/לפרויקט.")
+                startRemoteTask(token, chatId, prompt)
+            }
         }
     }
 

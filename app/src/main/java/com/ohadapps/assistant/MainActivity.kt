@@ -673,7 +673,10 @@ fun App(ctx: Context) {
                             TelegramConfig.save(ctx, tgEnabled,
                                 tgChatId.toLongOrNull() ?: 0L, tgToken.ifBlank { null })
                             tgToken = ""
-                            if (tgEnabled) { RemoteControlService.stop(ctx); RemoteControlService.start(ctx) }
+                            if (tgEnabled) {
+                                RemoteControlService.stop(ctx); RemoteControlService.start(ctx)
+                                scope.launch(Dispatchers.IO) { registerTelegramCommands(ctx) }
+                            }
                             tgNote = "נשמר ✓ הטוקן מוצפן ב־Keystore."
                         }) { Text("שמור טלגרם") }
                         Spacer(Modifier.width(8.dp))
@@ -878,6 +881,20 @@ fun App(ctx: Context) {
                                                 fileRef.mimeType, fileRef.displayName)
                                             if (i != null) runCatching { ctx.startActivity(i) }
                                         }) { Text("שתף") }
+                                    Spacer(Modifier.width(8.dp))
+                                    OutlinedButton(shape = RoundedCornerShape(50),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                        onClick = {
+                                            msgs.add(Msg("step",
+                                                "שולח לטלגרם: ${fileRef.displayName}…"))
+                                            scope.launch(Dispatchers.IO) {
+                                                val result =
+                                                    sendFileRefToTelegram(ctx, fileRef)
+                                                withContext(Dispatchers.Main) {
+                                                    msgs.add(Msg("step", result))
+                                                }
+                                            }
+                                        }) { Text("שלח לטלגרם") }
                                 }
                             }
                         }

@@ -133,6 +133,20 @@ fun writeProjectTextFile(ctx: Context, rawName: String, content: String): File {
     return file
 }
 
+// Files received over Telegram land in app-private storage (never executed,
+// name sanitized, collisions get a timestamp suffix instead of overwriting).
+fun writeIncomingTelegramFile(ctx: Context, rawName: String, bytes: ByteArray): File {
+    val dir = File(ctx.filesDir, "telegram_files").apply { mkdirs() }
+    var file = File(dir, safeFileName(rawName))
+    if (file.exists()) {
+        val stem = file.nameWithoutExtension
+        val ext = file.extension
+        file = File(dir, "$stem-${System.currentTimeMillis() / 1000}.$ext")
+    }
+    file.writeBytes(bytes)
+    return file
+}
+
 // Resolve a stored FileRef uri for open/share: SAF content:// passes through,
 // app-private file:// goes through FileProvider.
 fun shareableUri(ctx: Context, stored: String): Uri? = runCatching {
