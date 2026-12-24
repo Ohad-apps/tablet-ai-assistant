@@ -81,6 +81,19 @@ class OverlayService : Service() {
                 planView.text = plan
                 planView.visibility = if (plan.isBlank()) View.GONE else View.VISIBLE
             }
+            // Sync with tasks started elsewhere (app chat / Telegram):
+            // same live status, same stop button, one task at a time.
+            if (AgentRunner.busy && !busy) {
+                busy = true
+                sendBtn.isEnabled = false
+                stopBtn.visibility = View.VISIBLE
+            } else if (!AgentRunner.busy && busy && runJob?.isActive != true) {
+                busy = false
+                sendBtn.isEnabled = true
+                stopBtn.visibility = View.GONE
+                setStatus("מוכן")
+            }
+            if (AgentRunner.busy) setStatus(AgentRunner.status)
             val pending = Gate.pending
             if (pending != null && expanded) {
                 approvalText.text = "אישור פעולה: $pending"
@@ -231,9 +244,8 @@ class OverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                 .apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6) }
             setOnClickListener {
-                runJob?.cancel(); Gate.answer(false)
-                busy = false; sendBtn.isEnabled = true
-                stopBtn.visibility = View.GONE; setStatus("הופסק")
+                AgentRunner.stop()
+                setStatus("הופסק")
             }
         }
         body = LinearLayout(this).apply {
@@ -347,34 +359,30 @@ class OverlayService : Service() {
         stopBtn.visibility = View.VISIBLE
         setStatus("חושב…")
         history.add(Msg("user", text))
-        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val key = runCatching { SecureKey.decrypt(prefs.getString("key", "") ?: "") }.getOrDefault("")
-        val base = prefs.getString("base", "https://integrate.api.nvidia.com/v1") ?: ""
-        val model = prefs.getString("model", "nvidia/nemotron-3.5-super-vl-120b-a12b") ?: ""
         val snapshot = history.toList()
-        runJob = scope.launch {
-            try {
-                val reply = withContext(Dispatchers.IO) {
-                    agent(this@OverlayService, base, key, model, snapshot) { step ->
-                        scope.launch { if (!step.contains("\n")) setStatus(step.take(90)) }
+        val started = AgentRunner.start(this, snapshot,
+            onStep = { step ->
+                scope.launch { if (!step.contains("\n")) setStatus(step.take(90)) }
+            },
+            onDone = { reply, cancelled ->
+                scope.launch {
+                    if (!cancelled) {
+                        history.add(Msg("assistant", reply))
+                        replyView.text = reply
+                        replyScroll.visibility = View.VISIBLE
+                        replyScroll.post { replyScroll.fullScroll(View.FOCUS_DOWN) }
                     }
+                    busy = false
+                    sendBtn.isEnabled = true
+                    stopBtn.visibility = View.GONE
+                    setStatus(if (cancelled) "הופסק" else "מוכן")
                 }
-                history.add(Msg("assistant", reply))
-                replyView.text = reply
-                replyScroll.visibility = View.VISIBLE
-                replyScroll.post { replyScroll.fullScroll(View.FOCUS_DOWN) }
-                setStatus("מוכן")
-            } catch (e: Exception) {
-                replyView.text = "שגיאה: ${e.message}"
-                replyScroll.visibility = View.VISIBLE
-                setStatus("שגיאה")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                setStatus("הופסק")
-            } finally {
-                busy = false
-                sendBtn.isEnabled = true
-                stopBtn.visibility = View.GONE
-            }
+            })
+        if (!started) {
+            busy = false
+            sendBtn.isEnabled = true
+            stopBtn.visibility = View.GONE
+            setStatus("עסוק במשימה קודמת")
         }
     }
 
