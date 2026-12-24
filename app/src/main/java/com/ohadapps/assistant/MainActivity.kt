@@ -2005,9 +2005,9 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
                 saveCheckpoint()
                 return "עצרתי כי נתקעתי: הכלי $name חזר עם אותם ארגומנטים ואותה תוצאה 3 פעמים. " +
                     "המטרה: $goal. " +
-                    if (PlanState.incomplete().isNotEmpty())
+                    (if (PlanState.incomplete().isNotEmpty())
                         "שלבים שלא הושלמו: " + PlanState.incomplete().joinToString(", ") { it.title } + ". "
-                    else "" +
+                    else "") +
                     if (longGoal) "המצב נשמר — אפשר להמשיך מהצ׳אט עם כפתור ׳המשך מטרה׳." else "נסה לנסח אחרת או לבדוק את המסך."
             }
             if (result.contains("[SCREENSHOT_ATTACHED]")) {
@@ -2023,6 +2023,7 @@ suspend fun agentInner(ctx: Context, base: String, key: String, model: String, h
         }
     }
     saveCheckpoint()
-    return "עצרתי אחרי $stepBudget צעדים." + if (PlanState.incomplete().isEmpty()) "" else "\n⚠️ לא הושלם: " + PlanState.incomplete().joinToString(", ") { it.title } +
-        if (longGoal) "\nהמצב נשמר — אפשר להמשיך עם כפתור ׳המשך מטרה׳ בצ׳אט." else 
+    return "עצרתי אחרי $stepBudget צעדים." +
+        (if (PlanState.incomplete().isEmpty()) "" else "\n⚠️ לא הושלם: " + PlanState.incomplete().joinToString(", ") { it.title }) +
+        if (longGoal) "\nהמצב נשמר — אפשר להמשיך עם כפתור ׳המשך מטרה׳ בצ׳אט." else ""
 }
