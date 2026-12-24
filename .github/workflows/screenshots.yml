@@ -37,13 +37,19 @@ jobs:
             python3 .github/scripts/tap_settings.py
             sleep 3
             adb exec-out screencap -p > real-settings.png
+            adb shell input swipe 800 1400 800 500 300
+            sleep 1
+            adb shell input swipe 800 1400 800 500 300
+            sleep 2
+            adb exec-out screencap -p > real-settings-remote.png
             python3 .github/scripts/island.py
-            ls -l real-chat.png real-settings.png island-collapsed.png island-expanded.png
+            ls -l real-chat.png real-settings.png real-settings-remote.png island-collapsed.png island-expanded.png
       - uses: actions/upload-artifact@v4
         with:
           name: real-screenshots
           path: |
             real-chat.png
             real-settings.png
+            real-settings-remote.png
             island-collapsed.png
             island-expanded.png
